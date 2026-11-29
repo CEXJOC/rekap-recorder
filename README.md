@@ -16,7 +16,7 @@ The code that runs on a player's PC for [Rekap](https://rekap.gg), a post-game r
 
 Only what the [data contract](docs/data-contract.md) lists, and only after the player has agreed once. There is no question after each game. The contract is a draft, written before the sending code moves here; where it differs from [What we record](https://rekap.gg/what-we-record), that page says what the installed app does today.
 
-What may be sent from a live game: the game's description (each slot's champion, team and position, with no names), the game second by second (the player's own gold, health and resource; every player's level, K/D/A, CS, ward score and items; game events), the clock that lines the video up with the game, and a **masked video** at one frame per second where everything is black except the top counters, the ally portraits, the minimap and the player's own HUD. Player names are replaced by slots P1 to P10 on the PC, before anything is sent.
+What may be sent from a live game: the game's description (each slot's champion, team and position, with no names), the game second by second (the player's own gold, health and resource; every player's level, K/D/A, CS, ward score and items; game events), the clock that lines the video up with the game, and a **masked video** at two frames per second where everything is black except the top counters, the ally portraits, the minimap and the player's own HUD. Player names are replaced by slots P1 to P10 on the PC, before anything is sent.
 
 What never leaves the PC:
 - the full-screen video;
@@ -28,7 +28,7 @@ What never leaves the PC:
 
 ### Where it goes, and how to stop it
 
-Where what is sent is stored today, for how long and with which processors is in [What we record](https://rekap.gg/what-we-record) and the [privacy policy](https://rekap.gg/privacy). The plan is Rekap's own servers in the European Union. A permanent setting turns uploading off at any time; the player can list everything that was sent and delete it. Signing in links an upload to the player's account; no name in the files does.
+Where what is sent is stored today, for how long and with which processors is in [What we record](https://rekap.gg/what-we-record) and the [privacy policy](https://rekap.gg/privacy). The plan is Rekap's own servers in the European Union. A permanent setting turns uploading off at any time; the player can see how many games were sent and delete them all. Uploads are filed under a pseudonymous code of the player's tester entry, not under their Rekap account, and no name is in the files.
 
 ## What is not here
 
