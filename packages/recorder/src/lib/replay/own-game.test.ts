@@ -8,6 +8,8 @@ it("reports actual queue stages including pause, capture progress and video fina
   expect(replayQueueMessage("waiting until the PC is idle for 120 s")).toContain("pause");
   expect(replayQueueMessage("EUW1_1: 23:46 of 26:06, 2.3x real time")).toContain("23:46 / 26:06");
   expect(replayQueueMessage("recording stopped at 2:53 (someone used the PC)")).toContain("pause");
+  expect(replayQueueMessage("desktop: recording video")).toContain("vidéo de revue");
+  expect(replayQueueMessage("EUW1_1 review: 6:12 of 15:33, 6.1x real time")).toBe("Vidéo de revue · 6:12 / 15:33");
   expect(replayQueueMessage("desktop: encoding video")).toContain("sauvegarde");
   expect(replayQueueMessage("desktop: finalizing capture")).toContain("finalisation");
   expect(replayQueueMessage("keys could not reach the replay (window not focused, try 1 of 3); waiting for idle to press again")).toContain("focus");

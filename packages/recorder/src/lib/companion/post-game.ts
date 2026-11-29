@@ -8,13 +8,26 @@ import type { LiveSample } from "../live/types";
 
 type Log = (message: string) => void;
 
-/** Runs one folder at a time; MapAnalysisRunner is the private one. */
+/**
+ * Runs one folder at a time; MapAnalysisRunner is the private one. A runner
+ * that `retries` (the server's, client.ts) answers `retry`, with why, for a
+ * game to send again later, and ends that run's log line with SENT_AGAIN; the
+ * recorder then also queues, at each start, the recent games without an
+ * analysis recorded since it first did (SERVER_SINCE_FILE).
+ */
 export type FolderRunner = {
   readonly available: boolean;
   readonly current: string | null;
-  run(dir: string): Promise<{ code: number | null; interrupted: boolean; error?: string }>;
+  readonly retries?: boolean;
+  run(dir: string): Promise<{ code: number | null; interrupted: boolean; error?: string; retry?: WaitReason }>;
   interrupt(): void;
 };
+
+export const SENT_AGAIN = "sent again later";
+
+/** Why a game waits: no tester code yet, the server busy (429), full (507), or not answering. */
+export const WAIT_REASONS = ["no-code", "busy", "full", "no-answer"] as const;
+export type WaitReason = (typeof WAIT_REASONS)[number];
 
 export type PostGame = {
   /** Writes the local review next to the session; `file` marks it as written. */
@@ -26,7 +39,28 @@ export type PostGame = {
     first: LiveSample;
     stopper: Stopper;
     log: Log;
+    /** A game recovered at the next start, perhaps after others: not among the last few. */
+    older?: boolean;
+    /** Asked again at a start, long after the game: looks once, without waiting for Riot to publish it. */
+    lookOnce?: boolean;
   }): Promise<void>;
+  /**
+   * Work checked once a minute while no game is recorded, finalized or
+   * analysed and the video limit is not running (the game upload,
+   * recording-upload.ts). `playing` turns true when a game starts: the work
+   * stops at once. `busy` holds folders queued for analysis.
+   */
+  idle?(work: {
+    liveDir: string;
+    companionDir: string;
+    ffmpeg: string | null;
+    busy: () => ReadonlySet<string>;
+    playing: () => boolean;
+    signal: AbortSignal;
+    log: Log;
+  }): Promise<void>;
+  /** A game whose full videos the video limit deleted: copies of it kept elsewhere go too. */
+  videoFreed?(recordingId: string): void;
   /** Folder analysis queued after each game and on request. */
   analysis?: {
     runner: FolderRunner;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { probeEncoder } from "./capture";
+import { captureNoticeText, gameClockStarted, probeEncoder } from "./capture";
 import type { RunResult } from "./process";
 
 const result = (over: Partial<RunResult> = {}): RunResult => ({
@@ -58,5 +58,24 @@ describe("probeEncoder", () => {
     expect(probe.encoder).toBeNull();
     expect(probe.listError).toBeDefined();
     expect(probe.attempts.length).toBeGreaterThan(0);
+  });
+});
+
+describe("capture notices", () => {
+  it("waits for the game clock: the loading screen holds it at 0.04 s", () => {
+    const loading = [{ gameTime: 0.04 }, { gameTime: 0.04 }, { gameTime: 0.04 }];
+    expect(gameClockStarted([])).toBe(false);
+    expect(gameClockStarted(loading)).toBe(false);
+    expect(gameClockStarted([...loading, { gameTime: 0.98 }])).toBe(true);
+    // A recording started mid-game: running from its first sample.
+    expect(gameClockStarted([{ gameTime: 612.4 }])).toBe(true);
+  });
+  it("speaks French to the player and leaves ffmpeg's detail to the log", () => {
+    const error = "ffmpeg exited with code 0; last ffmpeg message: Error retrieving a packet from demuxer";
+    expect(captureNoticeText({ kind: "stopped", error, waitSeconds: 2 })).toBe("La capture d’écran s’est arrêtée ; Rekap la relance dans 2 s.");
+    expect(captureNoticeText({ kind: "resumed", error, gapSeconds: 4.04 })).toBe(
+      "La capture d’écran a été coupée 4 s puis a repris : la vidéo montre une image figée pendant ce temps.",
+    );
+    expect(captureNoticeText({ kind: "resumed", error, gapSeconds: 6.7 })).toContain("coupée 6,7 s");
   });
 });

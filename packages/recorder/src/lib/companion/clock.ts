@@ -45,7 +45,14 @@ export function computeClockOffset(
     durationSeconds != null && durationSeconds > 0
       ? startedAtMs + durationSeconds * 1000
       : Infinity;
+  // The loading screen: the Live Client repeats one game time under a second
+  // until the game starts, so those samples are no estimate (a long one widened
+  // the spread past the 10 s and 1 s limits that drop the offset and the POV facts).
+  const started = samples[0]?.gameTime < 1 ? samples.findIndex((s) => s.gameTime !== samples[0].gameTime) : 0;
+  // If the loading clock never advanced, none of the samples is an in-game clock reading.
+  if (started < 0) return { offset: null, spread: null, count: 0 };
   const offsets = samples
+    .slice(started)
     .filter((s) => s.t >= startedAtMs && s.t <= end)
     .map((s) => s.gameTime - (s.t - startedAtMs) / 1000)
     .sort((a, b) => a - b);

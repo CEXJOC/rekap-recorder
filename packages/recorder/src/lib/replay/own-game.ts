@@ -9,11 +9,14 @@ export function replayQueueMessage(line: string): string | null {
   if (line.includes("keys could not reach the replay")) return "Le replay n’a pas pris le focus · attends sans utiliser le PC, nouvel essai…";
   if (line.includes("recording stopped") && line.includes("someone used the PC")) return "Enregistrement en pause · le PC est utilisé. Il reprendra automatiquement au repos.";
   if (line.includes("Opening the replay again")) return "Le replay s’est figé · réouverture et reprise de l’enregistrement…";
+  const review = line.match(/ review: (\d+:\d{2}) of (\d+:\d{2}),/);
+  if (review) return `Vidéo de revue · ${review[1]} / ${review[2]}`;
   const time = line.match(/: (\d+:\d{2}) of (\d+:\d{2}),/);
   if (time) return `Enregistrement du replay · ${time[1]} / ${time[2]}`;
   if (line.includes("recording 0:00 to")) return "Replay ouvert · enregistrement en cours…";
   if (line.includes("fog of team") && line.includes("selecting")) return "Ouverture du replay · préparation du joueur et du brouillard…";
   if (line === "desktop: encoding tracks") return "Capture terminée · préparation des pistes d’analyse…";
+  if (line === "desktop: recording video") return "Pistes prêtes · enregistrement de la vidéo de revue…";
   if (line === "desktop: encoding video") return "Capture terminée · sauvegarde de la vidéo…";
   if (line === "desktop: verifying capture") return "Vidéo sauvegardée · vérification de l’enregistrement…";
   if (line === "desktop: finalizing capture") return "Enregistrement vérifié · finalisation et fermeture du replay…";
@@ -70,11 +73,11 @@ export function ownReplayPlayer(
 ) {
   const match = schema.parse(raw);
   if (match.metadata.matchId !== matchId)
-    throw new Error("La partie reçue ne correspond pas à la demande.");
+    throw new Error("La game reçue ne correspond pas à la demande.");
   const player = match.info.participants.find((p) => p.puuid === puuid);
-  if (!player) throw new Error("Cette partie n’appartient pas à ton compte.");
+  if (!player) throw new Error("Cette game n’appartient pas à ton compte.");
   if (comparePatch(match.info.gameVersion, installed) !== 0)
-    throw new Error("Replay expiré : cette partie utilise un autre patch.");
+    throw new Error("Replay expiré : cette game utilise un autre patch.");
   if (
     ![420, 440, 400].includes(match.info.queueId) ||
     match.info.gameDuration < 900

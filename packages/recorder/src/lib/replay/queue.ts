@@ -234,6 +234,16 @@ export const isGameFault = (reason: string) =>
   /incompatible|not downloadable/i.test(reason) && !/state: checking/i.test(reason);
 
 /**
+ * Whether a Replay API failure says the API is off: the game answers on its
+ * port, but every /replay/ path is unknown to it (404 "Invalid URI format"),
+ * as when it started without EnableReplayApi=1 under [General] in game.cfg.
+ * No game can then be recorded: the setup's fault, not the game's. Two games
+ * on DEPLA failed three times each that way on 2026-10-27.
+ */
+export const isReplayApiOff = (reason: string) =>
+  /Local League API \w+ \/replay\/\S+ returned 404:[\s\S]*Invalid URI format/.test(reason);
+
+/**
  * The game processes to end when the queue closes its replay: the one that
  * answers on the Replay API, and the one the queue opened, as long as a game
  * client still runs under its ID. A frozen replay does not answer, and ending
@@ -262,7 +272,11 @@ export const nextFogTeam = (state: QueueState): Team =>
 
 /**
  * The selected player's role changes from one game to the next, top first.
- * With the fog alternating, each role of each team comes up once in ten games.
+ * The role turns on every recording, a second pass's too, while the fog
+ * alternates over first passes only (replay-queue.ts). With first passes
+ * alone, each role of each team comes up once in ten games; in the paired
+ * order (REPLAY.md) ten games (15 recordings) give each role once under one
+ * team's fog and twice under the other's.
  */
 export const nextSelectedRole = (state: QueueState): Role =>
   ROLES[
@@ -397,13 +411,16 @@ export function withReplayScoreboard(cfg: string): string | null {
 
 /**
  * The game.cfg settings every recording needs, set before each replay opens:
- * the replay's scoreboard drawn in full, and the minimap's camp countdowns.
- * On 2026-10-16, the 178 of 659 prepared recordings without camp clocks all
- * came from the PCs whose minimap drew an hourglass on a respawning camp and
- * no countdown; the PC with MinimapEnableAllTimers=1 and ShowNeutralCamps=1
- * under [HUD] had clocks in all 477 of its recordings.
+ * the Replay API itself, the replay's scoreboard drawn in full, and the
+ * minimap's camp countdowns. On 2026-10-16, the 178 of 659 prepared
+ * recordings without camp clocks all came from the PCs whose minimap drew an
+ * hourglass on a respawning camp and no countdown; the PC with
+ * MinimapEnableAllTimers=1 and ShowNeutralCamps=1 under [HUD] had clocks in
+ * all 477 of its recordings. On 2026-10-27 DEPLA's queue failed every game
+ * from the afternoon on, its replays answering 404 on /replay/ (isReplayApiOff).
  */
 export const REPLAY_GAME_CFG = [
+  { section: "General", key: "EnableReplayApi", value: "1" },
   { section: "Replay", key: "ShowReplayScoreboard", value: "1" },
   { section: "HUD", key: "MinimapEnableAllTimers", value: "1" },
   { section: "HUD", key: "ShowNeutralCamps", value: "1" },

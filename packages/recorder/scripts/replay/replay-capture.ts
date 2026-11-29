@@ -19,6 +19,7 @@ import { panelGaps, showsPanel } from "../../src/lib/replay/panel";
 import { findSelectedPanel, type SelectionSample } from "../../src/lib/replay/selection";
 import { fitFramesArgs, pngSize, screenFit, type AnchoredBox } from "../../src/lib/companion/screen-fit";
 import { readDisplay, REPLAY_DISPLAY, sameDisplay, withDisplay, type Display } from "../../src/lib/replay/replay-display";
+import { leagueInstallDir } from "../../src/lib/companion/league-install";
 import {
   Box,
   Candidate,
@@ -26,6 +27,7 @@ import {
   captureLabels,
   frozenFrom,
   isGameFault,
+  isReplayApiOff,
   minimalInterface,
   PANEL_SEARCH_1080,
   REPEATED_FRAMES,
@@ -39,7 +41,6 @@ import {
   REPLAY_GAME_CFG,
   withReplaySettings,
 } from "../../src/lib/replay/queue";
-import { hostname } from "node:os";
 
 import {
   ensureReplayDownloaded,
@@ -67,7 +68,9 @@ import {
   replaySeed,
   sleep,
   userIdleSeconds,
+  windowsSession,
 } from "./replay-client";
+import { sessionRefusal } from "../../src/lib/replay/session";
 
 import { writeCooldowns } from "./replay-cooldown-reader";
 
@@ -148,11 +151,8 @@ const SAME_FREEZE_SECONDS = 10;
 // Game seconds a resumed piece records before the frame it resumes at, and
 // drops: the stale places lasted about 1 s (two frames); 10 s cost 2 s of real time.
 const RESUME_LEAD_SECONDS = 10;
-const gameCfg = path.join(
-  process.env.LEAGUE_INSTALL_DIR ?? "C:\\Riot Games\\League of Legends",
-  "Config",
-  "game.cfg",
-);
+// Where the Riot Client installed League (LEAGUE_INSTALL_DIR first), as the recorder finds it.
+const gameCfg = path.join(leagueInstallDir(), "Config", "game.cfg");
 
 const SCANCODES: Record<string, number> = {
   ctrl: 0x1d,
@@ -224,10 +224,10 @@ let lastClosedAt = 0;
 let openedReplay: number | null = null;
 /**
  * Sets the game.cfg settings every recording needs (REPLAY_GAME_CFG: the
- * replay's scoreboard drawn in full, the minimap's camp countdowns). The game
- * reads the file when a replay starts, and no replay is open here. A missing
- * file is left alone: the check in setGoldMode stops the queue if it matters.
- * A player's own import sets only the scoreboard, as before: the camp timers
+ * Replay API, the replay's scoreboard drawn in full, the minimap's camp
+ * countdowns). The game reads the file when a replay starts, and no replay is
+ * open here. A missing file is left alone: the check in setGoldMode stops the
+ * queue if it matters. A player's own import leaves the camp timers out: they
  * are a preference of their own game.
  */
 async function setReplaySettings() {
@@ -237,7 +237,7 @@ async function setReplaySettings() {
   } catch {
     return;
   }
-  const fixed = withReplaySettings(cfg, ownPuuid ? REPLAY_GAME_CFG.filter((s) => s.section === "Replay") : REPLAY_GAME_CFG);
+  const fixed = withReplaySettings(cfg, ownPuuid ? REPLAY_GAME_CFG.filter((s) => s.section !== "HUD") : REPLAY_GAME_CFG);
   if (fixed === null) return;
   await writeFile(gameCfg, fixed.cfg);
   log(`set ${fixed.changed.join(", ")} in ${gameCfg}`);
@@ -311,6 +311,30 @@ async function openReplay(gameId: string) {
   await launchReplay(gameId);
   openedReplay = await replayProcessId();
 }
+/**
+ * Waits up to three minutes for the opened replay to answer on the Replay API.
+ * One that answers 404 on /replay/ all that time has the API off
+ * (isReplayApiOff): every game would fail the same way, so the queue stops and
+ * says what game.cfg holds, rather than failing game after game.
+ */
+async function waitForReplayApi() {
+  try {
+    await waitFor(async () => (await replayRequest<Playback>("/replay/playback")).length > 0, 180_000);
+  } catch (error) {
+    if (!isReplayApiOff((error as Error).message)) throw error;
+    let value: string | null = null;
+    try {
+      value = gameCfgValue(readFileSync(gameCfg, "utf8"), "General", "EnableReplayApi");
+    } catch {}
+    const setting = `EnableReplayApi=${value ?? "absent"}`;
+    throw new SetupError(
+      ownPuuid
+        ? `Le replay s’est ouvert sans son API (${setting} dans ${gameCfg}) : ferme League, puis réessaie.`
+        : `The replay opened with its Replay API off (/replay/playback answered 404 "Invalid URI format" for 3 minutes). ${gameCfg} has ${setting} under [General]; the queue sets it to 1 before each replay, so if it says 1, League reads another game.cfg (LEAGUE_INSTALL_DIR). Fix it, then start the queue again.`,
+    );
+  }
+}
+
 /** True once no game client is left. */
 export async function closeReplay() {
   const closed = await closeReplayClient(openedReplay, Boolean(ownPuuid)).catch(() => false);
@@ -361,7 +385,12 @@ function frozenFrame(dir: string) {
   return first === null ? null : files.length - run.length + first;
 }
 
-/** Waits until nobody has used the keyboard or mouse for --idle-seconds. */
+/**
+ * Waits until nobody has used the keyboard or mouse for --idle-seconds. The
+ * queue, not a player's own import, also waits for the PC's own screen: over
+ * Remote Desktop or disconnected, League and replays opened on a screen
+ * nobody watched (2026-11-04 to 08; launch-guard.ts).
+ */
 export async function waitUntilIdle(reason: string) {
   let told = "";
   while (!stopReason) {
@@ -370,14 +399,17 @@ export async function waitUntilIdle(reason: string) {
       return;
     }
     const paused = existsSync(pauseFile);
-    const idle = paused ? 0 : await userIdleSeconds();
-    if (!paused && idle >= idleSeconds) return;
+    const away = !paused && !ownPuuid ? sessionRefusal(await windowsSession()) : null;
+    const idle = paused || away ? 0 : await userIdleSeconds();
+    if (!paused && !away && idle >= idleSeconds) return;
     const why = paused
       ? `paused while ${pauseFile} exists`
-      : `waiting until the PC is idle for ${idleSeconds} s`;
+      : away
+        ? `waiting: ${away}`
+        : `waiting until the PC is idle for ${idleSeconds} s`;
     if (told !== why) log(`${why} (${reason})`);
     told = why;
-    await sleep(ownPuuid ? 1000 : paused ? 15_000 : Math.max(5, idleSeconds - idle) * 1000);
+    await sleep(ownPuuid ? 1000 : paused || away ? 15_000 : Math.max(5, idleSeconds - idle) * 1000);
   }
 }
 
@@ -799,6 +831,13 @@ const ENEMY_BASE: Record<Team, { x: number; z: number }> = {
   100: { x: 13900, z: 13900 },
   200: { x: 900, z: 900 },
 };
+/** What quietWorld changes, taken from a /replay/render answer to put back. */
+const worldAndCamera = (render: Record<string, unknown>) =>
+  Object.fromEntries(
+    [...Object.keys(WORLD_OFF), "cameraMode", "cameraPosition", "cameraRotation", "cameraAttached", "fieldOfView"]
+      .filter((k) => k in render)
+      .map((k) => [k, render[k]]),
+  );
 async function quietWorld(team: Team) {
   const base = ENEMY_BASE[team];
   const now = await replayRequest<Record<string, unknown>>("/replay/render");
@@ -946,24 +985,12 @@ async function setSelection(
   player: ReplayParticipant,
   workDir: string,
   minimap: LocateResult,
-  team: Team,
 ): Promise<{ check: SelectionCheck; panel?: Panel }> {
-  // With the world kept (own imports), the camera moves when the player is
-  // selected, and the world shows through the frames and the top bar: 2-17% of
-  // their pixels changed and no pair passed (2026-10-13). The check runs with
-  // the world off and the camera parked, as the research queue records, and
-  // the world comes back for the recording.
-  if (!keepWorld) return checkSelection(player, workDir, minimap);
-  const before = await replayRequest<Record<string, unknown>>("/replay/render");
-  await quietWorld(team);
-  try {
-    return await checkSelection(player, workDir, minimap);
-  } finally {
-    // The camera too: left parked in its mode, it showed the map's edge
-    // and did not follow the selected player (panel in 82% of frames).
-    const keys = [...Object.keys(WORLD_OFF), "cameraMode", "cameraPosition", "cameraRotation", "cameraAttached", "fieldOfView"];
-    await replayRequest("/replay/render", "POST", Object.fromEntries(keys.filter((k) => k in before).map((k) => [k, before[k]])));
-  }
+  // The world is off and the camera parked here, own imports included: with
+  // the world kept, the camera moved when the player was selected and the
+  // world showed through the frames and the top bar (2-17% of their pixels
+  // changed, no pair passed, 2026-10-13).
+  return checkSelection(player, workDir, minimap);
 }
 
 async function checkSelection(
@@ -977,16 +1004,12 @@ async function checkSelection(
   const off = await recordPng(path.join(workDir, "select-off"), start, SELECTION_CHECK_AT, rate, "selection check");
   // The game answers with the player's name, but may not accept that name
   // back: asked for "你噶博弈" it selected nobody, asked for "Orianna" it
-  // answered "你噶博弈" (2026-10-13). So the champion's name comes first
-  // (unique in a Summoner's Rift game), and the name that worked is the one
-  // used again.
-  let selection = "";
-  let selectBy = "";
-  for (const name of [player.championName, player.riotIdGameName])
-    if (name && !selection) {
-      selection = await select(name);
-      if (selection) selectBy = name;
-    }
+  // answered "你噶博弈" (2026-10-13). So the player is selected by champion
+  // name only (unique in a Summoner's Rift game). The Riot ID fallback went
+  // with the pseudonymized games (2026-10-20, doc/tasks/share-pseudonymization.md):
+  // shared match files no longer hold it.
+  const selectBy = player.championName;
+  const selection = selectBy ? await select(selectBy) : "";
   const check: SelectionCheck = { ok: false, at: SELECTION_CHECK_AT, selection, searchArea: PANEL_SEARCH_1080 };
   const fail = async (reason: string) => {
     await select("");
@@ -1150,19 +1173,22 @@ export async function recordGame(
     await openReplay(gameId);
   }
   try {
-    await waitFor(
-      async () => (await replayRequest<Playback>("/replay/playback")).length > 0,
-      180_000,
-    );
+    await waitForReplayApi();
     await focusGame();
     const render = await replayRequest<Record<string, unknown>>("/replay/render");
     const ui = minimalInterface(render, selected !== null);
     await replayRequest("/replay/render", "POST", ui);
-    if (!keepWorld) await quietWorld(team);
+    // The world and camera the replay draws, kept for the review video only.
+    const shown = keepWorld ? worldAndCamera(await replayRequest<Record<string, unknown>>("/replay/render")) : null;
+    // The tracks are recorded as the research queue records them, own imports
+    // too: the world off and the camera parked over the enemy base. Left to
+    // the replay, the camera followed the action, the selected player's or
+    // not, and its rectangle crossed the minimap's icons (2026-11-02).
+    await quietWorld(team);
 
     const gold = await setGoldMode(workDir);
     const fog = await setFog(team, workDir);
-    const selection = selected ? await setSelection(selected.player, workDir, fog.check.minimap, team) : null;
+    const selection = selected ? await setSelection(selected.player, workDir, fog.check.minimap) : null;
     if (ownPuuid && !selection?.check.ok)
       throw new SetupError("Le joueur du compte connecté n’a pas pu être sélectionné dans le replay.");
     const panel = selection?.panel ?? null;
@@ -1179,13 +1205,13 @@ export async function recordGame(
     const restore = async () => {
       await focusGame();
       await replayRequest("/replay/render", "POST", ui);
-      if (!keepWorld) await quietWorld(team);
+      await quietWorld(team);
       await setGoldMode(workDir);
       await setFog(team, workDir);
     };
     // A replay that froze or closed is opened again and set up as at the
     // start; the selection comes back with whileRecording.
-    const recover = async () => {
+    const recoverWith = (again: () => Promise<void>) => async () => {
       if (!(await closeReplay())) throw new StallError("The frozen replay could not be closed.");
       await afterCooldown();
       try {
@@ -1196,16 +1222,17 @@ export async function recordGame(
         await afterCooldown();
         await openReplay(gameId);
       }
-      await waitFor(async () => (await replayRequest<Playback>("/replay/playback")).length > 0, 180_000);
-      await restore();
+      await waitForReplayApi();
+      await again();
     };
-    // Each piece's start drops the selection (and quietWorld clears it): set it again as each piece records.
-    const whileRecording = panel ? () => reselect(panel.selectBy, Boolean(ownPuuid)) : undefined;
+    // Each piece's start drops the selection (and quietWorld clears it): set
+    // it again as each piece records, the camera left parked.
+    const whileRecording = panel ? () => reselect(panel.selectBy) : undefined;
     const rec = await recordPng(path.join(workDir, "frames"), 0, end, fps, c.matchId, {
       restore,
       whileRecording,
       endTolerance: endStallSeconds,
-      recover,
+      recover: recoverWith(restore),
     });
     if (rec.files.length < expected * 0.95)
       throw new Error(`Recorded ${rec.files.length} frames, expected ${expected}.`);
@@ -1219,8 +1246,39 @@ export async function recordGame(
     if (ownPuuid) log("desktop: encoding tracks");
     await cropTracks(rec.files, fog.check.minimap, outDir, panel?.box ?? null);
     if (ownPuuid) {
+      // The review video: with --keep-world, a second pass with the world and
+      // the replay's camera, once the tracks are safe; else, or when that
+      // pass fails, the tracks' own frames.
+      const review = async (world: Record<string, unknown>): Promise<string[] | null> => {
+        if ((await freeBytes()) - expected * 2e6 < minFree) {
+          log(`${c.matchId}: review video from the tracks' frames (not enough disk for a second pass)`);
+          return null;
+        }
+        const showWorld = async () => {
+          await focusGame();
+          await replayRequest("/replay/render", "POST", { ...ui, ...world });
+          await setFog(team, workDir);
+        };
+        log("desktop: recording video");
+        try {
+          await replayRequest("/replay/render", "POST", world);
+          const pass = await recordPng(path.join(workDir, "review"), 0, end, fps, `${c.matchId} review`, {
+            restore: showWorld,
+            whileRecording: panel ? () => reselect(panel.selectBy, true) : undefined,
+            endTolerance: endStallSeconds,
+            recover: recoverWith(showWorld),
+          });
+          if (pass.files.length >= expected * 0.95) return pass.files;
+          log(`${c.matchId}: review video from the tracks' frames (the second pass recorded ${pass.files.length} of ${expected} frames)`);
+        } catch (error) {
+          if (error instanceof SetupError || error instanceof ClientError || error instanceof GameError || stopped()) throw error;
+          log(`${c.matchId}: review video from the tracks' frames (${(error as Error).message})`);
+        }
+        return null;
+      };
+      const frames = (shown && (await review(shown))) || rec.files;
       log("desktop: encoding video");
-      await run(ffmpegPath!, ["-hide_banner", "-loglevel", "error", "-y", "-framerate", String(fps), "-i", path.join(path.dirname(rec.files[0]), "%06d.png"), "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-threads", "1", "-movflags", "+faststart", path.join(outDir, "screen.mp4")]);
+      await run(ffmpegPath!, ["-hide_banner", "-loglevel", "error", "-y", "-framerate", String(fps), "-i", path.join(path.dirname(frames[0]), "%06d.png"), "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-threads", "1", "-movflags", "+faststart", path.join(outDir, "screen.mp4")]);
     }
     // Every frame of the panel's track is checked: a panel in some frames is
     // kept, with the stretches of game time it was missing.
@@ -1266,6 +1324,7 @@ export async function recordGame(
       } catch (error) {
         log(`${c.matchId}: cooldowns not read (${(error as Error).message}); npm run replay:cooldowns reads them later`);
       }
+    const alias = ownPuuid ? "" : (process.env.SHARE_PC?.trim() ?? "");
     const capture = {
       version: "replay-capture-0.1",
       matchId: c.matchId,
@@ -1275,7 +1334,8 @@ export async function recordGame(
       tier: c.tier,
       // Which queue PC recorded it (never a player's own PC), and its game.cfg
       // settings then: the camp clocks depend on them (2026-10-16).
-      recorder: { ...(ownPuuid ? {} : { host: hostname() }), gameCfg: replaySettingsNow(c.matchId) },
+      // An alias (SHARE_PC), never the computer's name: the file is shared.
+      recorder: { ...(alias ? { alias } : {}), gameCfg: replaySettingsNow(c.matchId) },
       ...captureLabels(team, kept !== null),
       fogCheck: fog.check,
       goldModeCheck: gold,
@@ -1284,12 +1344,14 @@ export async function recordGame(
             participantId: who.participantId,
             teamId: who.teamId,
             championName: who.championName,
-            riotIdGameName: who.riotIdGameName ?? null,
             role: who.teamPosition || null,
             rotationTurn: selected!.turn,
           }
         : null,
-      selectionCheck: selection?.check ?? null,
+      // The name the game answered stays out of the file: only whether it selected someone.
+      selectionCheck: selection?.check
+        ? { ...selection.check, selection: selection.check.selection ? "selected" : "" }
+        : null,
       fps,
       startTime: 0,
       frames: rec.files.length,

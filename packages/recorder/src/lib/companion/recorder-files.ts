@@ -12,9 +12,13 @@ export const RECORDER_FILES = [
   "companion/encoder.ts",
   "companion/ffmpeg-output.ts",
   "companion/game-display.ts",
+  "companion/game-front.ts",
+  "companion/hud-settings.ts",
   "companion/league-client.ts",
+  "companion/league-install.ts",
   "companion/live-games-only.ts",
   "companion/masked-screen.ts",
+  "companion/live-masked.ts",
   "companion/minimap-area.ts",
   "companion/post-game.ts",
   "companion/process.ts",
@@ -24,6 +28,8 @@ export const RECORDER_FILES = [
   "companion/segments.ts",
   "companion/state.ts",
   "companion/status.ts",
+  "companion/video-limit-default.ts",
+  "companion/video-limit.ts",
   "live/account-identity.ts",
   "live/compact.ts",
   "live/session.ts",
@@ -37,6 +43,7 @@ export const RECORDER_FILES = [
 export const RECORDER_ASSETS = [
   "src/lib/map/assets/minimap-reference.png",
   "scripts/companion/game-display.ps1",
+  "scripts/companion/game-front.ps1",
 ] as const;
 
 /**
@@ -45,13 +52,14 @@ export const RECORDER_ASSETS = [
  * (replay-queue.ts: game choice, fog rotation, sharing) stays private.
  */
 export const REPLAY_FILES = [
-  "scripts/common/game-files.ts",
+  "scripts/common/game-read.ts",
   "scripts/dataset/replay.ts",
   "scripts/replay/own-replay.ts",
   "scripts/replay/replay-capture.ts",
   "scripts/replay/replay-client.ts",
   "scripts/replay/replay-cooldown-reader.ts",
   "src/lib/companion/league-client.ts",
+  "src/lib/companion/league-install.ts",
   "src/lib/companion/screen-fit.ts",
   "src/lib/map/perception/locate.ts",
   "src/lib/map/perception/raster.ts",
@@ -65,5 +73,6 @@ export const REPLAY_FILES = [
   "src/lib/replay/queue.ts",
   "src/lib/replay/replay-display.ts",
   "src/lib/replay/selection.ts",
+  "src/lib/replay/session.ts",
   "src/lib/riot/patch.ts",
 ] as const;

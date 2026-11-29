@@ -5,8 +5,8 @@
 // full screen's, so screen-mode analysis reads it unchanged. This is the
 // track meant to leave the PC under the data contract (doc/tasks/open-recorder.md).
 //
-// Rectangles are measured on native 1920×1080 with the default HUD scale
-// (2026-10-12, own recordings). Other screens are brought to that geometry
+// Rectangles are measured on native 1920×1080 (2026-10-12, own recordings);
+// the HUD's grows with the game's interface scale (hudScale). Other screens are brought to that geometry
 // first (screen-fit.ts): 16:9 scaled, 16:10 to 5:4 rebuilt surface by surface;
 // ultrawide screens get no masked track.
 // The minimap is located on the recording itself, since its size is a setting.
@@ -15,12 +15,13 @@ import { writeFileSync } from "node:fs";
 import type { CaptureArea } from "./encoder";
 import { minimapArea } from "./minimap-area";
 import { decodePng, Raster } from "../map/perception/raster";
+import { FOREGROUND_RULE, NEVER_IN_FRONT, nothingConfirmed } from "./game-front";
 import { REFERENCE, fitGraph, screenFit, type Anchor, type Fit } from "./screen-fit";
 
 /** Written next to screen.mp4 when the companion runs with --masked. */
 export const MASKED_FILE = "masked.mp4";
-/** Screen-mode analysis reads one frame a second (sampleEvery 1). */
-export const MASKED_FPS = 1;
+/** Screen-mode analysis reads two frames a second (OWN_RECORDING_EVERY 0.5; 1 before 2026-11-04). */
+export const MASKED_FPS = 2;
 
 export type Region = CaptureArea & { name: "top" | "allies" | "minimap" | "recall" | "hud" };
 
@@ -38,9 +39,40 @@ export const MASKED_SIZE = REFERENCE;
 /** The edge or centre each kept surface is pinned to (screen-fit.ts). */
 export const REGION_ANCHORS: Record<Region["name"], Anchor> = { top: "right", allies: "right", minimap: "right", recall: "center", hud: "center" };
 
-/** Kept surfaces of a 1920×1080 screen, or null for an unmeasured size. */
-export function keptRegions(screen: { width: number; height: number }, minimap: CaptureArea): Region[] | null {
+/**
+ * How much bigger the game draws its bottom HUD than at GlobalScale 0 (the
+ * interface scale in game.cfg, 0 to 1): 1 + GlobalScale / 2, about
+ * HUD_SCALE_CENTRE. Measured on the health bar in 1920×1080 pixels
+ * (2026-11-03): 276 px at 0 (Practice Tool and a first paired own game),
+ * 334 px at 0.44 (8 of a tester's 9 games, 342 in one), 414 px at 1.00 (another
+ * tester's 10 games, 2560×1440); with 15 web screenshots its two ends fit a
+ * centre at x 961, y 1088. The recall strip, top counters and ally row stay
+ * where they are at either scale (both testers' frames).
+ */
+export function hudScale(globalScale: number) {
+  return 1 + Math.min(1, Math.max(0, globalScale)) / 2;
+}
+export const HUD_SCALE_CENTRE = { x: 961, y: 1088 };
+/**
+ * The bottom HUD at GlobalScale 0 with a margin: stats panel to item block
+ * (557–1207 px) and the buff row above it (from 950 px), on a 1920×1080 web
+ * screenshot whose health bar is 274 px. At 1.5 times it ends at 355 and
+ * 1330 px, as a screenshot at GlobalScale 1 shows.
+ */
+const HUD_AT_ZERO = { x0: 540, y0: 940, x1: 1225, y1: 1080 };
+
+/**
+ * Kept surfaces of a 1920×1080 screen, or null for an unmeasured size. The
+ * HUD's rectangle grows with `globalScale` (null when unknown: the largest),
+ * never smaller than the one measured on 2026-10-12.
+ */
+export function keptRegions(screen: { width: number; height: number }, minimap: CaptureArea, globalScale: number | null = 0): Region[] | null {
   if (screen.width !== 1920 || screen.height !== 1080) return null;
+  const s = hudScale(globalScale ?? 1);
+  const c = HUD_SCALE_CENTRE;
+  const hudX = Math.min(460, Math.floor(c.x + (HUD_AT_ZERO.x0 - c.x) * s));
+  const hudY = Math.min(955, Math.floor(c.y + (HUD_AT_ZERO.y0 - c.y) * s));
+  const hudRight = Math.max(1460, Math.ceil(c.x + (HUD_AT_ZERO.x1 - c.x) * s));
   const right = screen.width;
   const m = MINIMAP_MARGIN;
   const left = Math.max(0, minimap.x - m);
@@ -60,8 +92,9 @@ export function keptRegions(screen: { width: number; height: number }, minimap: 
     // The recall title and channel bar above the HUD (own-recall-hud.ts reads
     // them at 925,780 and 758,795 in screen pixels); the world around stays black.
     { name: "recall", x: 460, y: 780, width: 1000, height: 30 },
-    // The HUD itself: portrait, abilities, items, health and resource bars.
-    { name: "hud", x: 460, y: 955, width: 1000, height: 125 },
+    // The HUD itself: stats, portrait, abilities, items, health and resource
+    // bars, at the game's interface scale.
+    { name: "hud", x: hudX, y: hudY, width: hudRight - hudX, height: screen.height - hudY },
   ];
 }
 
@@ -94,28 +127,70 @@ export function blackBoxes(size: { width: number; height: number }, kept: readon
 }
 
 /**
- * ffmpeg arguments: one frame a second, taken by the same fps filter the
+ * The fps filter of a track that holds the frames the analysis reads. The
+ * analysis samples every 0.5 s with `fps=2` (video.ts, OWN_RECORDING_EVERY):
+ * the last frame before t + 0.25. `fps=n` keeps the last frame before each
+ * edge of its slots, at k/n + 1/(2n), so at the analysis' own rate it keeps
+ * its very frames. Until 2026-11-04 the analysis read once a second, and a
+ * 2 fps track was rounded down to hold those frames (masked-0.3).
+ */
+export function maskedFrames(fps: number) {
+  return `fps=${fps}`;
+}
+
+/**
+ * masked.json's version: 0.2 holds the analysis' frames at any rate
+ * (maskedFrames); 0.3 also keeps the HUD at the game's interface scale; 0.4
+ * holds the frames of the analysis every 0.5 s.
+ */
+export const MASKED_VERSION = "masked-0.4";
+
+/**
+ * ffmpeg arguments: two frames a second, taken by the same fps filter the
  * analysis reads with (video.ts, fps=1/every), so both keep the very same
  * frames; black boxes over everything else, in 4:4:4 so odd edges stay exact.
- * Measured on a 60 s clip read like the analysis (2026-10-12): mean minimap
- * difference 1.99 against 4.68 for a 2 fps grid, 5.89 for frames kept at
- * their own times and 3.40 for the full 30 fps; 5.2 s of encoding.
+ * Measured at one a second on a 60 s clip read like the analysis
+ * (2026-10-12): mean minimap difference 1.99 against 4.68 for another grid,
+ * 5.89 for frames kept at their own times and 3.40 for the full 30 fps.
  */
-export function maskArgs(input: string, output: string, screen: { width: number; height: number }, regions: readonly Region[]) {
+export function maskArgs(
+  input: string,
+  output: string,
+  screen: { width: number; height: number },
+  regions: readonly Region[],
+  fps: number = MASKED_FPS,
+  hwaccel: string | null = null,
+  /** Stretches (video seconds) wholly black: League was not in front (game-front.ts). */
+  hidden: readonly { from: number; to: number }[] = [],
+) {
   const boxes = blackBoxes(MASKED_SIZE, regions).map((b) => `drawbox=x=${b.x}:y=${b.y}:w=${b.width}:h=${b.height}:color=black:t=fill`);
+  // A comma inside an expression is escaped in a filter string.
+  if (hidden.length) boxes.push(`drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='${hidden.map((s) => `between(t\\,${s.from}\\,${s.to})`).join("+")}'`);
   const surfaces = regions.map((r) => ({ ...r, anchor: REGION_ANCHORS[r.name] }));
-  const graph = `${fitGraph(screenFit(screen), surfaces, "yuv444p", [`fps=${MASKED_FPS}`])};[fit]${boxes.length ? boxes.join(",") : "null"}[out]`;
+  // Decoded on the GPU, the frames stay there until the fps filter has kept
+  // its two a second: only those come down to the CPU (nv12, then as before).
+  const pre = hwaccel ? [maskedFrames(fps), "hwdownload", "format=nv12"] : [maskedFrames(fps)];
+  const graph = `${fitGraph(screenFit(screen), surfaces, "yuv444p", pre)};[fit]${boxes.length ? boxes.join(",") : "null"}[out]`;
   return [
-    "-v", "error", "-y", "-i", input,
+    "-v", "error", "-y",
+    // d3d11va decodes into d3d11 frames (ffmpeg's name for that format).
+    ...(hwaccel ? ["-hwaccel", hwaccel, "-hwaccel_output_format", hwaccel === "d3d11va" ? "d3d11" : hwaccel] : []),
+    "-i", input,
     "-filter_complex", graph, "-map", "[out]",
-    "-an", "-r", String(MASKED_FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    "-an", "-r", String(fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
     output,
   ];
 }
 
-function run(ffmpeg: string, args: string[], stdout = false): Promise<Buffer> {
+/** d3d11va first on Windows (unless RIFTRECALL_SOFTWARE_DECODE), then software. */
+export function maskedDecoders(platform: NodeJS.Platform = process.platform, env: Record<string, string | undefined> = process.env): (string | null)[] {
+  return platform === "win32" && env.RIFTRECALL_SOFTWARE_DECODE !== "true" ? ["d3d11va", null] : [null];
+}
+
+function run(ffmpeg: string, args: string[], stdout = false, signal?: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn(ffmpeg, args, { windowsHide: true });
+    // `signal` kills ffmpeg (a game starting): the promise then rejects.
+    const child = spawn(ffmpeg, args, { windowsHide: true, signal });
     const out: Buffer[] = [];
     let error = "";
     child.stdout.on("data", (chunk: Buffer) => stdout && out.push(chunk));
@@ -125,8 +200,8 @@ function run(ffmpeg: string, args: string[], stdout = false): Promise<Buffer> {
   });
 }
 
-const frameAt = async (ffmpeg: string, video: string, seconds: number, scale: string | null): Promise<Raster> =>
-  decodePng(await run(ffmpeg, ["-v", "error", "-ss", String(seconds), "-i", video, ...(scale ? ["-vf", scale] : []), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"], true));
+const frameAt = async (ffmpeg: string, video: string, seconds: number, scale: string | null, signal?: AbortSignal): Promise<Raster> =>
+  decodePng(await run(ffmpeg, ["-v", "error", "-ss", String(seconds), "-i", video, ...(scale ? ["-vf", scale] : []), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"], true, signal));
 
 /** The scale under which the minimap is located: 1080 px high, its 1920×1080 size for 16:9. */
 function locateScale(fit: Fit) {
@@ -140,9 +215,16 @@ function locateScale(fit: Fit) {
  * The locator can differ by a pixel between frames: the most frequent square
  * wins, and a move of more than 2 px means no answer. With `scale` (an ffmpeg
  * filter), frames are scaled first and the square is in the scaled pixels.
+ * `signal` kills the three extractions (a game starting).
  */
-export async function recordedMinimap(ffmpeg: string, video: string, durationSeconds: number, scale: string | null = null): Promise<CaptureArea | null> {
-  const found = await Promise.all([0.3, 0.5, 0.8].map(async (f) => minimapArea(await frameAt(ffmpeg, video, Math.round(durationSeconds * f), scale))));
+export async function recordedMinimap(
+  ffmpeg: string,
+  video: string,
+  durationSeconds: number,
+  scale: string | null = null,
+  signal?: AbortSignal,
+): Promise<CaptureArea | null> {
+  const found = await Promise.all([0.3, 0.5, 0.8].map(async (f) => minimapArea(await frameAt(ffmpeg, video, Math.round(durationSeconds * f), scale, signal))));
   if (found.some((a) => !a)) return null;
   const areas = found as NonNullable<(typeof found)[number]>[];
   const key = (a: CaptureArea) => `${a.x},${a.y},${a.width}`;
@@ -158,20 +240,41 @@ export async function writeMaskedScreen(options: {
   input: string;
   output: string;
   screen: { width: number; height: number; durationSeconds: number };
-}): Promise<{ regions: Region[] } | { skipped: string }> {
-  const { ffmpeg, input, output, screen } = options;
+  signal?: AbortSignal;
+  /** Frames a second; two by default, as the analysis reads. */
+  fps?: number;
+  /** The game's GlobalScale (hud.json, hudGlobalScale); unknown keeps the largest HUD. */
+  globalScale?: number | null;
+  /** Stretches black on the track: League was not confirmed in front (notInFrontSpans); null refuses writing an unverified track. */
+  hidden?: readonly { from: number; to: number }[] | null;
+}): Promise<{ regions: Region[]; decoder: string } | { skipped: string }> {
+  const { ffmpeg, input, output, screen, signal, fps = MASKED_FPS, globalScale = null, hidden = null } = options;
+  if (hidden === null) return { skipped: "No foreground window log: masked track withheld to avoid capturing other windows." };
+  if (nothingConfirmed(hidden, screen.durationSeconds)) return { skipped: NEVER_IN_FRONT };
   const fit = screenFit(screen);
   if (fit.kind === "unsupported") return { skipped: fit.reason };
-  const found = await recordedMinimap(ffmpeg, input, screen.durationSeconds, locateScale(fit));
+  const found = await recordedMinimap(ffmpeg, input, screen.durationSeconds, locateScale(fit), signal);
   if (!found) return { skipped: "The minimap was not found at the same place on three frames." };
   // Found 1080 px high; on a narrower screen it moves right with its edge.
   const minimap = fit.kind === "relayout" ? { ...found, x: found.x + REFERENCE.width - fit.scaledWidth } : found;
-  const regions = keptRegions(MASKED_SIZE, minimap)!;
-  await run(ffmpeg, maskArgs(input, output, screen, regions));
+  const regions = keptRegions(MASKED_SIZE, minimap, globalScale)!;
+  // The GPU decodes first, as the analysis does (map/pipeline/video.ts): the
+  // CPU then only handles the frames kept. Where the GPU cannot, the software
+  // decodes; both give the same frames.
+  let decoder = "software";
+  for (const hwaccel of maskedDecoders()) {
+    try {
+      await run(ffmpeg, maskArgs(input, output, screen, regions, fps, hwaccel, hidden), false, signal);
+      decoder = hwaccel ?? "software";
+      break;
+    } catch (error) {
+      if (!hwaccel || signal?.aborted) throw error;
+    }
+  }
   // What the track holds, for whoever reads it without the recording.
   writeFileSync(
     output.replace(/\.mp4$/, ".json"),
-    `${JSON.stringify({ version: "masked-0.1", fps: MASKED_FPS, ...MASKED_SIZE, source: { width: screen.width, height: screen.height }, minimap, regions }, null, 2)}\n`,
+    `${JSON.stringify({ version: MASKED_VERSION, fps, ...MASKED_SIZE, source: { width: screen.width, height: screen.height }, globalScale, minimap, regions, foregroundVerified: true, foregroundRule: FOREGROUND_RULE, hidden }, null, 2)}\n`,
   );
-  return { regions };
+  return { regions, decoder };
 }

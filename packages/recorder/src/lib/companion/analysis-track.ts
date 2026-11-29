@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   blackBoxes,
   keptRegions,
+  MASKED_FPS,
   MASKED_SIZE,
   REGION_ANCHORS,
 } from "./masked-screen";
@@ -21,6 +22,13 @@ export const analysisTrackProfileSchema = z
       width: dimension.min(32),
       height: dimension.min(32),
     }),
+    /**
+     * "masked": the masked track recorded during the game (live-masked.ts):
+     * masked.mp4's surfaces at its interface scale, two frames a second,
+     * H.264. Absent: the experimental lossless analysis track.
+     */
+    track: z.enum(["analysis", "masked"]).optional(),
+    globalScale: z.number().min(0).max(1).nullable().optional(),
   })
   .superRefine((p, ctx) => {
     if (
@@ -125,21 +133,27 @@ export function analysisClockCommand(
   return `csetpts@${CLOCK_FILTER} -1 expr PTS-${(-shift).toFixed(3)}/TB\n`;
 }
 
-/** Select 1 fps on the shared GPU source before CPU readback. */
+/** The track's frames a second: the analysis track's, or masked.mp4's for the masked one. */
+export const trackFps = (profile: Pick<AnalysisTrackProfile, "track">) => (profile.track === "masked" ? MASKED_FPS : ANALYSIS_TRACK_FPS);
+
+/** Select the track's frames on the shared GPU source before CPU readback. */
 export function analysisTrackGraph(
   profile: AnalysisTrackProfile,
   hardware = true,
   clocked = false,
 ) {
   const p = analysisTrackProfileSchema.parse(profile);
-  const regions = analysisTrackRegions(p.minimap);
+  const masked = p.track === "masked";
+  const regions = masked
+    ? keptRegions(MASKED_SIZE, p.minimap, p.globalScale ?? null)!.map((r) => ({ ...r, anchor: REGION_ANCHORS[r.name] }))
+    : analysisTrackRegions(p.minimap);
   const fit = fitGraph(
     screenFit(p.source),
     regions,
-    "rgb24",
+    masked ? "yuv444p" : "rgb24",
     [
       ...(clocked ? [`setpts@${CLOCK_FILTER}=PTS`] : []),
-      `fps=${ANALYSIS_TRACK_FPS}`,
+      `fps=${trackFps(p)}`,
       ...(hardware ? ["hwdownload", "format=bgra"] : []),
     ],
   ).replace("[0:v]", "[analysis-source]");
@@ -150,6 +164,20 @@ export function analysisTrackGraph(
     )
     .join(",");
   return `[0:v]split=2[full][analysis-source];${fit};[fit]${mask || "null"}[analysis]`;
+}
+
+/**
+ * The masked variant's output (live-masked.ts): masked.mp4's encoder
+ * settings, one thread (the game runs beside it), Matroska so a killed
+ * capture keeps what it wrote.
+ */
+export function maskedTrackOutputArgs(file: string) {
+  return [
+    "-map", "[analysis]", "-an",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-threads", "1",
+    "-f", "matroska", "-cluster_time_limit", "1000", "-flush_packets", "1",
+    "-y", file,
+  ];
 }
 
 /** Independent crash-readable lossless RGB output for each capture segment. */

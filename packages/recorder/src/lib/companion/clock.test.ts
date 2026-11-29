@@ -33,6 +33,19 @@ describe("clock offset", () => {
     expect(computeClockOffset(samples, START).offset).toBeCloseTo(-3.02, 2);
   });
 
+  it("ignores the loading screen, where the Live Client repeats one game time", () => {
+    // 228 s of loading inside a 1,380 s video: the spread was 158.9 s on such a recording (Ekko, 2026-10-10).
+    const loading = Array.from({ length: 228 }, (_, i) => ({ t: START + i * 1000, gameTime: 0.19 }));
+    const playing = game(1148, 0.57).map((s) => ({ ...s, t: s.t + 229_000 }));
+    const result = computeClockOffset([...loading, ...playing], START, 1380);
+    expect(result.offset).toBeCloseTo(-228.45, 1);
+    expect(result.spread).toBeLessThan(0.1);
+    expect(result.count).toBe(1148);
+    // If the loading clock never advances across the whole recording, return unknown rather than keeping loading samples.
+    const stuck = Array.from({ length: 30 }, (_, i) => ({ t: START + i * 1000, gameTime: 0.1 }));
+    expect(computeClockOffset(stuck, START, 30)).toEqual({ offset: null, spread: null, count: 0 });
+  });
+
   it("ignores samples outside the video", () => {
     const samples = [
       { t: START - 5000, gameTime: 0 }, // before capture started

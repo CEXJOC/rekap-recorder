@@ -1,5 +1,5 @@
 // Child-process helpers: below-normal priority (the game keeps the CPU) and
-// whole-tree termination on Windows.
+// whole-tree termination (on Linux, of a child started with `detached`).
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { constants, setPriority } from "node:os";
 
@@ -28,7 +28,14 @@ export function killTree(child: ChildProcess) {
       { windowsHide: true, stdio: "ignore" },
     );
     if (result.status === 0) return;
-  }
+  } else
+    try {
+      // A child started with `detached` leads its own process group: all of it.
+      process.kill(-child.pid, "SIGKILL");
+      return;
+    } catch {
+      // not a group leader
+    }
   child.kill("SIGKILL");
 }
 
@@ -58,11 +65,14 @@ export type RunResult = {
   timedOut: boolean;
 };
 
-/** Runs a short-lived command at below-normal priority and collects output. */
+/**
+ * Runs a short-lived command at below-normal priority and collects output.
+ * `signal` kills it; it then ends with code null once the command has exited.
+ */
 export function run(
   command: string,
   args: string[],
-  options: { timeoutMs?: number; maxOutput?: number } = {},
+  options: { timeoutMs?: number; maxOutput?: number; signal?: AbortSignal } = {},
 ): Promise<RunResult> {
   const { timeoutMs = 120_000, maxOutput = 256 * 1024 } = options;
   return new Promise((done) => {
@@ -72,6 +82,7 @@ export function run(
     const child = spawn(command, args, {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      signal: options.signal,
     });
     lowerPriority(child.pid);
     const keep = (buffer: string, chunk: Buffer) =>
@@ -83,6 +94,8 @@ export function run(
       killTree(child);
     }, timeoutMs);
     child.on("error", (error) => {
+      // Stopped by `signal`: it ends once the command has exited ("close").
+      if (error.name === "AbortError") return;
       clearTimeout(timer);
       done({
         code: null,

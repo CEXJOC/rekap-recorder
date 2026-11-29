@@ -1,11 +1,12 @@
 // The companion: waits for a League game, records the Live Client Data API
-// (src/lib/live/session.ts) and the screen (capture.ts), finalizes one
-// session folder when the game ends, hands it to the post-game hooks (local
-// review, match download, minimap analysis: post-game.ts), then waits for the
-// next game. Post-game review only: nothing is shown in game,
+// (src/lib/live/session.ts) and the screen (capture.ts), and when the game
+// ends goes back to waiting for the next one while it finalizes the session
+// folder in the background and hands it to the post-game hooks (local
+// review, match download, minimap analysis: post-game.ts). Post-game review
+// only: nothing is shown in game,
 // and the game process is never touched (official local API + Desktop
 // Duplication, like OBS or ShadowPlay). See doc/COMPANION.md.
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { liveGamesOnly } from "./live-games-only";
 import { recordedQueuesOnly } from "./recorded-queues";
@@ -18,10 +19,14 @@ import {
   readSamples,
   recordLiveSession,
   Stopper,
+  type LiveClient,
 } from "../live/session";
 import { LiveSample } from "../live/types";
 import {
+  CaptureRecording,
+  captureNoticeText,
   finalizeVideo,
+  gameClockStarted,
   probeEncoder,
   readRecording,
   ScreenInfo,
@@ -30,14 +35,29 @@ import {
 import { SPREAD_WARNING_SECONDS } from "./clock";
 import { isStaleControl, parseStopRequest } from "./control";
 import { CaptureArea, EncoderName } from "./encoder";
+import {
+  describeHudSnapshot,
+  gameEndWindow,
+  HUD_FILE,
+  hudGlobalScale,
+  readHudSettings,
+  readHudSnapshot,
+  recordHudSettings,
+  recoveredHudWindow,
+} from "./hud-settings";
+import { finishLiveMasked, knownProfile } from "./live-masked";
 import { lcuRequest } from "./league-client";
+import { leagueInstallDir } from "./league-install";
+import { applyVideoLimit, KEPT_FILE, recordingVideos } from "./video-limit";
 import type { AnalysisTrackProfile } from "./analysis-track";
 import { MASKED_FILE, writeMaskedScreen } from "./masked-screen";
-import type { PostGame } from "./post-game";
+import { SENT_AGAIN, type PostGame } from "./post-game";
 import { grabFrame, minimapArea } from "./minimap-area";
 import { lowerPriority } from "./process";
 import { gameDisplay } from "./game-display";
+import { notInFrontSpans, watchGameFront } from "./game-front";
 import { gapSeconds } from "./segments";
+import type { WaitReason } from "./post-game";
 import {
   analysisCanContinue,
   CompanionEvent,
@@ -73,12 +93,71 @@ export type VideoOptions = {
   area?: CaptureArea;
   /** After the game, also write masked.mp4: only the surfaces Rekap reads (masked-screen.ts). */
   masked?: boolean;
+  /**
+   * Also record the masked track during the game (live-masked.ts), at the
+   * minimap of the latest game with the same settings; full-screen NVENC only.
+   * For now beside masked.mp4, to compare the analyses of both.
+   */
+  maskedLive?: boolean;
   /** Experimental; never selected automatically for analysis. */
   analysisProfile?: AnalysisTrackProfile;
 };
 
 /** How often --minimap-only looks for the minimap until it is on screen. */
 const LOCATE_EVERY_MS = 5_000;
+
+/**
+ * A game the analysis server cannot take is sent again after 5 minutes, then
+ * twice as long each time, at most 6 hours apart. At each start, a runner that
+ * retries (post-game.ts) also gets the ten newest games of the last 14 days
+ * with a video and no analysis, recorded since SERVER_SINCE_FILE.
+ */
+const RETRY_MS = 5 * 60_000;
+const MAX_RETRY_MS = 6 * 3_600_000;
+const retryAfter = (tries: number) => Math.min(RETRY_MS * 2 ** tries, MAX_RETRY_MS);
+const AT_START_DAYS = 14;
+const AT_START_GAMES = 10;
+
+/** A recording's start from its folder name (2026-11-02T21-46-49Z-Viktor), or NaN. */
+const startedMs = (name: string) => Date.parse(name.slice(0, 20).replace(/T(\d\d)-(\d\d)-(\d\d)Z$/, "T$1:$2:$3Z"));
+
+/**
+ * In the recorder's folder: `{ since }`, written once, the first time this PC
+ * queued games at start for the server's runner. A game recorded before was
+ * recorded under texts that did not say it leaves: never sent by that pass,
+ * only by « Relancer l'analyse ». Sending them is the founders' decision.
+ */
+export const SERVER_SINCE_FILE = "server-analysis-since.json";
+
+/** The time in SERVER_SINCE_FILE, written now when missing or unreadable; Infinity when it cannot be written. */
+function serverSince(statusDir: string, log: Log) {
+  const file = join(statusDir, SERVER_SINCE_FILE);
+  try {
+    const since = Date.parse(JSON.parse(readFileSync(file, "utf8")).since);
+    if (Number.isFinite(since)) return since;
+  } catch {
+    // Missing or damaged: from now.
+  }
+  const now = Date.now();
+  try {
+    writeFileSync(file, `${JSON.stringify({ since: iso(now) })}\n`);
+    return now;
+  } catch (error) {
+    log(`Cannot write ${file}: ${errorText(error)}; no game queued at start.`);
+    return Infinity;
+  }
+}
+
+/** The last run in an analysis log failed for good, not to be sent again. */
+function failedForGood(log: string) {
+  try {
+    const tail = readFileSync(log, "utf8").slice(-8192);
+    const last = tail.slice(tail.lastIndexOf("=== "));
+    return /exit code [1-9]/.test(last) && !last.includes(SENT_AGAIN);
+  } catch {
+    return false;
+  }
+}
 
 const describeArea = (a: CaptureArea) =>
   `${a.width}x${a.height} at (${a.x}, ${a.y})`;
@@ -127,6 +206,24 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+/** A recorded game without its Riot files is asked again at each start for this long, at most RIOT_AGAIN_PER_START a start. */
+const RIOT_AGAIN_DAYS = 14;
+const RIOT_AGAIN_PER_START = 5;
+
+/** A recording folder's start time from its name (2026-11-02T21-46-49Z-Viktor), or NaN. */
+const folderStartMs = (name: string) => Date.parse(name.slice(0, 20).replace(/T(\d\d)-(\d\d)-(\d\d)Z$/, "T$1:$2:$3Z"));
+
+/** The game mode the Live Client gave as the game started (meta.json), when readable. */
+function recordedGameMode(dir: string): string | undefined {
+  try {
+    const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as { payload?: { gameData?: { gameMode?: unknown } } };
+    const mode = meta.payload?.gameData?.gameMode;
+    return typeof mode === "string" ? mode : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function describeScreen(screen: ScreenInfo): string[] {
   const offset =
     screen.clockOffsetSeconds === null
@@ -151,11 +248,58 @@ function describeScreen(screen: ScreenInfo): string[] {
   return lines;
 }
 
+/** The game's interface settings into the session's hud.json; never stops a recording. */
+function noteHudSettings(
+  dir: string,
+  phase: "start" | "end",
+  log: Log,
+  writtenWithin?: { from: number; to: number },
+) {
+  try {
+    const snapshot = recordHudSettings(dir, phase, { writtenWithin });
+    if (phase === "start")
+      log(
+        snapshot
+          ? `Interface settings: ${describeHudSnapshot(snapshot)}.`
+          : "Interface settings unknown: game.cfg not found (set LEAGUE_INSTALL_DIR).",
+      );
+    return snapshot;
+  } catch (error) {
+    log(`Could not save ${HUD_FILE}: ${errorText(error)}`);
+    return null;
+  }
+}
+
+/** How often the end snapshot looks for the game's write of game.cfg. */
+const HUD_END_POLL_MS = 5_000;
+
+/**
+ * The end snapshot, once the game has written game.cfg after its end (it
+ * does when it closes, possibly after the remux): polled until the end of
+ * gameEndWindow, a stop or the next game's start. Without that write, end
+ * stays null, never a value the game wrote before or a later game wrote.
+ */
+async function noteHudEnd(dir: string, samples: LiveSample[], stopper: Stopper, nextGame: () => boolean, log: Log) {
+  const window = gameEndWindow(samples);
+  if (!window) return log("Interface settings at the end unknown: the game's end was not seen.");
+  while (!stopper.stopped && !nextGame()) {
+    if (noteHudSettings(dir, "end", log, window)) return;
+    if (Date.now() >= window.to) break;
+    await stopper.sleep(HUD_END_POLL_MS);
+  }
+  log(`Interface settings at the end unknown: game.cfg not written after ${basename(dir)} ended.`);
+}
+
 type Game = {
   info: LiveSessionInfo;
   samples: LiveSample[];
   capture: Promise<ScreenRecorder | null>;
+  /** Whether League's window is in front, logged while the game records (game-front.ts). */
+  front: { stop: () => void } | null;
 };
+
+/** A game whose capture has stopped and whose video is still to be made. */
+type Ended = { game: Game; recording: CaptureRecording | null };
 
 export async function runCompanion(options: CompanionOptions): Promise<number> {
   const log = options.log ?? timestamped;
@@ -241,8 +385,25 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
   const mapEnabled = Boolean(postGame.analysis);
   const runner = postGame.analysis?.runner ?? null;
   const analysisQueue: string[] = [];
+  // Games the analysis server could not take: when each is sent again and why, and its tries so far.
+  const later = new Map<string, { at: number; why: WaitReason }>();
+  const tries = new Map<string, number>();
+  // The page shows the next try and its reason.
+  const noteLater = () => {
+    const next = [...later.values()].sort((a, b) => a.at - b.at)[0];
+    status.update({ analysisRetryAt: next ? iso(next.at) : null, analysisRetryWhy: next?.why ?? null });
+  };
   let analysis: Promise<void> | null = null;
+  // Ended games whose video is being made, oldest first, one at a time in the
+  // background while the next game is waited for or recorded.
+  const unfinished: Ended[] = [];
+  let finalizing: Promise<void> | null = null;
+  // The sessions a crashed or killed companion left, finished in the background
+  // while the Live Client is polled: a recorder restarted during a game records
+  // the rest of it at once instead of after their videos (recall-review brief).
+  let recovering: Promise<void> = Promise.resolve();
   let current: Game | null = null;
+  let gamesStarted = 0; // a game's end snapshot stops looking once the next one starts
   let stopByControl = false;
   let captures: ScreenRecorder[] = [];
   let pumpRequests = () => {};
@@ -265,6 +426,8 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
   const controlTimer = setInterval(() => {
     if (machine.stopping) return;
     pumpRequests();
+    enforceVideoLimit();
+    runIdleWork();
     if (!existsSync(controlPath)) return;
     const request = parseStopRequest(
       readJson(controlPath),
@@ -375,6 +538,17 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
       return null;
     if (video.analysisProfile && (encoder !== "h264_nvenc" || area))
       log("Experimental analysis track skipped: full-screen NVENC is required.");
+    // The masked track in game, where the minimap's place is known (live-masked.ts).
+    let liveProfile: AnalysisTrackProfile | undefined;
+    if (video.maskedLive && encoder === "h264_nvenc" && !area) {
+      const hud = readHudSnapshot();
+      const known = knownProfile(options.outDir, hud, basename(dir));
+      if (known) {
+        const scale = Number(hud?.hud.GlobalScale);
+        liveProfile = { source: known.source, minimap: known.minimap, track: "masked", globalScale: Number.isFinite(scale) && scale >= 0 && scale <= 1 ? scale : null };
+        log(`Masked track recorded in game: the minimap of ${known.from} (${known.minimap.width} px at ${known.minimap.x},${known.minimap.y}).`);
+      } else log("Masked track in game skipped: no earlier game with these minimap settings; it is made after the game.");
+    }
     const recorder = new ScreenRecorder(
       video.ffmpeg,
       {
@@ -382,11 +556,15 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
         fps: video.fps,
         monitor: video.monitor,
         ...(area ? { area } : {}),
-        ...(video.analysisProfile && encoder === "h264_nvenc" && !area ? {analysisProfile: video.analysisProfile} : {}),
+        ...(liveProfile ? { analysisProfile: liveProfile } : video.analysisProfile && encoder === "h264_nvenc" && !area ? { analysisProfile: video.analysisProfile } : {}),
       },
       dir,
       log,
-      (message) => status.update({ lastError: message }),
+      // A gap that ends before the game clock starts, in the loading screen,
+      // is logged only: no second of the game shows a frozen frame (2026-10-29).
+      (notice) => {
+        if (gameClockStarted(current?.samples ?? [])) status.update({ lastError: captureNoticeText(notice) });
+      },
     );
     captures.push(recorder);
     recorder.start();
@@ -404,7 +582,8 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
   const runAnalyses = () => {
     if (analysis) return;
     analysis = (async () => {
-      while (runner && postGame.analysis && analysisQueue.length && analysisCanContinue(machine)) {
+      // A video being made goes first: the next analysis starts once it is saved.
+      while (runner && postGame.analysis && analysisQueue.length && analysisCanContinue(machine) && !unfinished.length) {
         const { logName } = postGame.analysis;
         const dir = analysisQueue.shift()!;
         status.update({analysisSession: basename(dir),lastError:null});
@@ -418,8 +597,16 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
         const result = await runner.run(dir);
         status.update({analysisSession: null});
         if (result.interrupted) break;
+        if (result.retry) {
+          // Moved back into the queue by the control timer once due (pumpRequests).
+          const tried = tries.get(dir) ?? 0;
+          tries.set(dir, tried + 1);
+          later.set(dir, { at: Date.now() + retryAfter(tried), why: result.retry });
+          noteLater();
+          log(`The analysis server cannot take ${basename(dir)} now (${result.error}); sent again at ${iso(later.get(dir)!.at)}.`);
+        } else tries.delete(dir);
         if (result.code === 0) log("Minimap analysis finished.");
-        else
+        else if (!result.retry)
           fail(
             `Minimap analysis failed (${result.error ?? `exit code ${result.code}`}); see ${join(dir, logName)}.`,
           );
@@ -435,9 +622,81 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     });
   };
 
+  // The player's video limit (video-limit.ts: the 20 latest games by
+  // default), checked once a minute while no game is recorded, finalized or
+  // analysed: masking a video before deleting it takes a minute or two, and a
+  // game starting stops it at once.
+  let limiting: Promise<void> | null = null;
+  // The recorder stopping kills its ffmpeg runs (awaited before the lock goes).
+  const limitStop = new AbortController();
+  let limitCheckedAt = 0;
+  // Any game the League client runs answers the Live Client API (polled every
+  // second while waiting), recorded or not: ARAM, customs, a replay (Codex).
+  let gameAnsweredAt = 0;
+  const gameRunning = () => current !== null || machine.stopping || Date.now() - gameAnsweredAt < 30_000;
+  // Recordings whose video stays (no kept track possible): asked once a run.
+  const limitKept = new Set<string>();
+  // Folders an analysis or a finalization holds, asked again before each step.
+  const queuedFolders = () =>
+    new Set([...analysisQueue, ...later.keys(), runner?.current ?? "", ...unfinished.map((u) => u.game.info.dir)].map((dir) => basename(dir)));
+  // The post-game idle work (the game upload), once a minute, never with the
+  // video limit: both run ffmpeg.
+  let idling: Promise<void> | null = null;
+  let idleCheckedAt = 0;
+  const runIdleWork = () => {
+    const idle = postGame.idle;
+    if (!idle || idling || limiting || analysis || finalizing || gameRunning() || Date.now() - idleCheckedAt < 60_000) return;
+    idleCheckedAt = Date.now();
+    idling = idle({
+      liveDir: options.outDir,
+      companionDir: statusDir,
+      ffmpeg: video.ffmpeg,
+      busy: queuedFolders,
+      playing: gameRunning,
+      signal: limitStop.signal,
+      log,
+    })
+      .catch((error) => log(`Idle work failed: ${errorText(error)}`))
+      .finally(() => {
+        idling = null;
+      });
+  };
+  const enforceVideoLimit = () => {
+    if (limiting || idling || analysis || finalizing || gameRunning() || !video.ffmpeg || Date.now() - limitCheckedAt < 60_000) return;
+    limitCheckedAt = Date.now();
+    // Asked again before each deletion: an analysis may be requested meanwhile.
+    const busy = () => new Set([...queuedFolders(), ...limitKept]);
+    limiting = applyVideoLimit({
+      liveDir: options.outDir,
+      companionDir: statusDir,
+      busy,
+      ffmpeg: video.ffmpeg,
+      playing: gameRunning,
+      signal: limitStop.signal,
+      onFreed: postGame.videoFreed,
+    })
+      .then((limited) => {
+        if (limited.freed.length)
+          log(`Video limit: deleted the video of ${limited.freed.length} older game(s), ${(limited.freedBytes / 1024 ** 3).toFixed(1)} GB freed; their ${KEPT_FILE} stays.`);
+        for (const { id, reason } of limited.kept) {
+          limitKept.add(id);
+          log(`Video limit: kept the video of ${id} (${reason}).`);
+        }
+      })
+      .catch((error) => log(`Video limit failed: ${errorText(error)}`))
+      .finally(() => {
+        limiting = null;
+      });
+  };
+
   pumpRequests = () => {
     if (!postGame.analysis || !runner?.available) return;
-    for (const dir of postGame.analysis.takeRequests()) {
+    const requested = postGame.analysis.takeRequests();
+    // A waiting game goes back into the queue once due, or at once when asked for.
+    const due = [...later].filter(([dir, { at }]) => at <= Date.now() || requested.includes(dir)).map(([dir]) => dir);
+    for (const dir of due) later.delete(dir);
+    if (due.length) noteLater();
+    for (const dir of [...due.filter((d) => !existsSync(join(d, "map.json"))), ...requested]) {
       if (!analysisQueue.includes(dir) && runner.current !== dir) analysisQueue.push(dir);
     }
     if (analysisQueue.length && machine.state !== "finalizing") {
@@ -446,10 +705,16 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     }
   };
 
-  const finishGame = async (game: Game, reason: EndReason) => {
+  // The end of a game, in the foreground: stops its capture and writes its
+  // report (seconds), then queues the video and goes back to the Live Client,
+  // so a game started meanwhile is recorded from its start.
+  const endGame = async (game: Game, reason: EndReason) => {
     dispatch({ type: "GAME_ENDED" });
     const { dir } = game.info;
     log(endMessage(reason, options.endAfter));
+    const startedBefore = gamesStarted;
+    void noteHudEnd(dir, game.samples, background, () => gamesStarted !== startedBefore, log);
+    game.front?.stop();
     const capture = await game.capture;
     const recording = capture ? await capture.stop() : null;
     captures = captures.filter((c) => c !== capture);
@@ -461,6 +726,52 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
         fail(`Could not write the report: ${errorText(error)}`);
       }
     }
+    unfinished.push({ game, recording });
+    runFinalizations();
+  };
+
+  const runFinalizations = () => {
+    if (finalizing) return;
+    finalizing = (async () => {
+      // One video at a time: the recovered sessions' first.
+      await recovering;
+      while (unfinished.length) await finishGame(unfinished[0]);
+    })()
+      .catch((error) => {
+        // Not expected (finishGame catches the video's failures). What is
+        // left keeps its screen.recording.json and is recovered next start.
+        unfinished.length = 0;
+        fail(`Could not finish the game: ${errorText(error)}`);
+        dispatch({ type: "FINALIZED", analyze: false });
+      })
+      .finally(() => {
+        finalizing = null;
+        status.update({ finalizingSession: null });
+      });
+  };
+
+  // The masked track recorded in game, checked and kept beside masked.mp4
+  // (live-masked.ts), for a game that just ended and for a recovered one.
+  const finishLiveTrack = async (ffmpeg: string, dir: string, recording: CaptureRecording, durationSeconds: number | null | undefined) => {
+    const profile = recording.analysisProfile;
+    if (profile?.track !== "masked" || !durationSeconds) return;
+    await finishLiveMasked({
+      ffmpeg,
+      dir,
+      files: recording.segments.flatMap((s) => (s.analysisFile ? [s.analysisFile] : [])),
+      profile,
+      globalScale: profile.globalScale ?? null,
+      durationSeconds,
+    })
+      .then((result) => log("written" in result ? `Saved ${result.written}, recorded in game.` : `Masked track in game dropped: ${result.dropped}.`))
+      .catch((error) => log(`Masked track in game failed: ${errorText(error)}`));
+  };
+
+  // In the background: the video (checked, aligned with the game clock),
+  // then the post-game hooks and the analysis queue, as before 2026-10-29.
+  const finishGame = async ({ game, recording }: Ended) => {
+    const { dir } = game.info;
+    status.update({ finalizingSession: game.info.name });
     let hasVideo = false;
     if (recording && video.ffmpeg) {
       try {
@@ -476,12 +787,15 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
           hasVideo = true;
           for (const line of describeScreen(screen)) log(line);
           if (screen.error) status.update({ lastError: screen.error });
+          await finishLiveTrack(video.ffmpeg, dir, recording, screen.durationSeconds);
           if (video.masked && !screen.area && screen.width && screen.height && screen.durationSeconds)
             await writeMaskedScreen({
               ffmpeg: video.ffmpeg,
               input: join(dir, screen.file),
               output: join(dir, MASKED_FILE),
               screen: { width: screen.width, height: screen.height, durationSeconds: screen.durationSeconds },
+              globalScale: hudGlobalScale(readHudSettings(dir)),
+              hidden: notInFrontSpans(dir, screen.startedAtMs, screen.durationSeconds),
             })
               .then((result) => log("skipped" in result ? `No ${MASKED_FILE}: ${result.skipped}` : `Saved ${MASKED_FILE} (${result.regions.map((r) => r.name).join(", ")} kept).`))
               .catch((error) => fail(`Masked video failed: ${errorText(error)}`));
@@ -507,13 +821,41 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     const wanted = { mapEnabled, scriptExists };
     if (shouldAnalyze(machine, { ...wanted, hasVideo }) && !analysisQueue.includes(dir) && runner?.current !== dir)
       analysisQueue.push(dir);
+    unfinished.shift();
     // Only one analysis worker runs; new recordings join its queue.
     const analyze =
       analysisQueue.length > 0 &&
       shouldAnalyze(machine, { ...wanted, hasVideo: true });
-    dispatch({ type: "FINALIZED", analyze });
-    if (machine.state === "analyzing") runAnalyses();
-    else idleStatus();
+    dispatch({ type: "FINALIZED", analyze, more: unfinished.length > 0 });
+    if (unfinished.length) return;
+    // Also while the next game records: the worker is economical in game.
+    if (analyze) runAnalyses();
+    if (machine.state === "waiting" || machine.state === "stopped") idleStatus();
+  };
+
+  // After recover, for a runner that retries (the server's): a game it could not take before the
+  // recorder stopped waits nowhere else. Newest first; a game recorded before SERVER_SINCE_FILE, or
+  // whose last run failed for good, is left to « Relancer l'analyse ».
+  const queueUnanalysed = () => {
+    const analysisHook = postGame.analysis;
+    if (!runner?.retries || !runner.available || !analysisHook) return;
+    if (!shouldAnalyze(machine, { mapEnabled, scriptExists: true, hasVideo: true })) return;
+    // Recorded since this PC first did this, in the last 14 days.
+    const since = Math.max(Date.now() - AT_START_DAYS * 86_400_000, serverSince(statusDir, log));
+    const busy = queuedFolders();
+    const ids = recordingVideos(options.outDir)
+      .filter((r) => r.bytes > 0 && !r.analysed && startedMs(r.id) >= since && !busy.has(r.id))
+      .map((r) => r.id)
+      .filter((id) => {
+        const dir = join(options.outDir, id);
+        return dir !== current?.info.dir && !readRecording(dir) && !failedForGood(join(dir, analysisHook.logName));
+      })
+      .sort()
+      .reverse()
+      .slice(0, AT_START_GAMES);
+    if (ids.length) log(`Queued ${ids.length} recent game(s) without an analysis.`);
+    for (const id of ids) analysisQueue.push(join(options.outDir, id));
+    pumpRequests();
   };
 
   // Finish sessions a crashed or killed companion left behind.
@@ -526,6 +868,10 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     } catch {
       return;
     }
+    // Games whose video is saved here go on as finishGame's do: Riot's match
+    // and the analysis. Before 2026-11-03 a game whose PC went off during its
+    // finalization waited for « Lancer l'analyse », without its Riot match.
+    const saved: { dir: string; samples: LiveSample[] }[] = [];
     for (const name of names) {
       const dir = join(options.outDir, name);
       const recording = readRecording(dir);
@@ -536,7 +882,8 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
         !existsSync(join(dir, postGame.review!.file));
       if (!recording && !needsReport) continue;
       log(`Recovering the unfinished session ${name}…`);
-      status.update({ state: "finalizing", session: name });
+      // Beside a game that may be recording now, as a game's own video is made (finishGame).
+      status.update({ finalizingSession: name });
       try {
         const samples = hasSamples ? readSamples(dir).samples : [];
         if (samples.length && needsReport) {
@@ -551,16 +898,69 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
             samples,
             log,
           });
-          if (screen) for (const line of describeScreen(screen)) log(line);
+          if (screen) {
+            for (const line of describeScreen(screen)) log(line);
+            await finishLiveTrack(video.ffmpeg, dir, recording, screen.durationSeconds);
+            saved.push({ dir, samples });
+          }
         }
+        const window = recoveredHudWindow(name, samples, names);
+        if (!window) log("Interface settings at the end unknown: the recording stopped before the game ended.");
+        else if (!noteHudSettings(dir, "end", log, window))
+          log("Interface settings at the end unknown: game.cfg was not written right after this game.");
       } catch (error) {
         fail(`Could not recover ${name}: ${errorText(error)}`);
       }
-      status.update({ state: machine.state, session: null, lastSession: name });
+      status.update({ finalizingSession: null, lastSession: name });
+    }
+    const scriptExists = runner?.available ?? false;
+    for (const { dir, samples } of saved) {
+      // Recovered later, maybe after other games: looked for around its own start.
+      if (postGame.afterGame && samples.length && !existsSync(join(dir, "match.json")))
+        void postGame
+          .afterGame({ dir, gameMode: recordedGameMode(dir), first: samples[0], stopper: background, log, older: true })
+          .catch((error) => log(`Post-game step failed: ${errorText(error)}`));
+      if (shouldAnalyze(machine, { mapEnabled, scriptExists, hasVideo: true }) && !existsSync(join(dir, "map.json")) && !analysisQueue.includes(dir))
+        analysisQueue.push(dir);
+    }
+    if (postGame.afterGame) void askRiotAgain(new Set(saved.map((s) => s.dir))).catch((error) => log(`Asking Riot again failed: ${errorText(error)}`));
+    pumpRequests();
+  };
+
+  // Games whose Riot files never came (the recorder quit or the PC went off before Riot published
+  // them): the newest of the last 14 days with a video and no match.json, one after the other, each
+  // looked up once. `asked` holds the games recover just asked.
+  const askRiotAgain = async (asked: ReadonlySet<string>) => {
+    const since = Date.now() - RIOT_AGAIN_DAYS * 86_400_000;
+    const ids = recordingVideos(options.outDir)
+      .filter((r) => r.bytes > 0 && folderStartMs(r.id) >= since)
+      .map((r) => r.id)
+      .sort()
+      .reverse();
+    let left = RIOT_AGAIN_PER_START;
+    for (const id of ids) {
+      if (!left || background.stopped) return;
+      const dir = join(options.outDir, id);
+      if (asked.has(dir) || existsSync(join(dir, "match.json")) || readRecording(dir) || !existsSync(join(dir, "samples.ndjson"))) continue;
+      const first = readSamples(dir).samples[0];
+      if (!first) continue;
+      left--;
+      await postGame.afterGame!({ dir, gameMode: recordedGameMode(dir), first, stopper: background, log, older: true, lookOnce: true }).catch((error) =>
+        log(`Post-game step failed: ${errorText(error)}`),
+      );
     }
   };
 
-  const liveClient = createLiveClient(options.url);
+  const answering = createLiveClient(options.url);
+  // Notes every answer, before the replay and queue filters (gameRunning).
+  const liveClient: LiveClient = {
+    ...answering,
+    getJson: async (timeout) => {
+      const raw = await answering.getJson(timeout);
+      if (raw !== null) gameAnsweredAt = Date.now();
+      return raw;
+    },
+  };
   const replayClient = createLiveClient(new URL("https://127.0.0.1:2999/replay/game"));
   // Only Solo/Duo, Flex and Draft games: the League client names the queue.
   const leagueQueue = async () => {
@@ -569,13 +969,20 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     // Customs and practice report 0 or -1: a real answer, never recorded.
     return typeof id === "number" ? id : null;
   };
-  const client = recordedQueuesOnly(liveGamesOnly(liveClient, replayClient), leagueQueue, log);
+  // A game the client cannot be asked about is not recorded: the home page says so.
+  const client = recordedQueuesOnly(liveGamesOnly(liveClient, replayClient), leagueQueue, log, (reason) =>
+    status.update({
+      lastError:
+        reason &&
+        `Game détectée, mais Rekap ne trouve pas le client League (dossier ${leagueInstallDir()}) : sans lui, impossible de vérifier le mode de jeu, donc cette game n’est pas enregistrée. Garde le client League ouvert ; s’il l’est et que League est installé ailleurs, mets son dossier dans LEAGUE_INSTALL_DIR (%APPDATA%\\Rekap\\.env).`,
+    }),
+  );
   let exitCode = 0;
   try {
     log(
       `Rekap companion (pid ${process.pid}). Post-game review only: nothing is shown in game.`,
     );
-    await recover();
+    recovering = recover().then(queueUnanalysed).catch((error) => fail(`Could not recover the unfinished sessions: ${errorText(error)}`));
     if (video.enabled && !video.autoMonitor && !machine.stopping) {
       log("Checking screen capture and encoders…");
       encoder = await probe();
@@ -584,8 +991,10 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
           `Screen capture ready: ${encoder}, ${video.fps} fps, monitor ${video.monitor}${video.minimapOnly ? `, minimap only (${video.area ? describeArea(video.area) : "found at game start"})` : ""}.`,
         );
     } else if (!video.enabled) log("Video recording is off (--no-video).");
+    // Not "everything stays": once the player agreed, the masked track, the
+    // analysis and the pseudonymized game data are sent (recording-upload.ts).
     log(
-      `Waiting for a League game at ${options.url.origin} (Ctrl+C to stop). Everything stays on this computer.`,
+      `Waiting for a League game at ${options.url.origin} (Ctrl+C to stop). The video stays on this computer.`,
     );
     while (!poll.stopped) {
       let reason: EndReason = "INTERRUPTED";
@@ -606,6 +1015,7 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
           {
             onStart: (info, first) => {
               dispatch({ type: "GAME_STARTED" });
+              gamesStarted++;
               status.update({
                 session: info.name,
                 champion: info.champion,
@@ -617,7 +1027,9 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
                 fail(`Screen capture failed to start: ${errorText(error)}`);
                 return null;
               });
-              current = { info, samples: [], capture };
+              noteHudSettings(info.dir, "start", log);
+              const front = video.enabled ? watchGameFront(options.root, info.dir, { log }) : null;
+              current = { info, samples: [], capture, front };
             },
             onSample: (sample) => {
               current?.samples.push(sample);
@@ -631,7 +1043,13 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
         if (!current) await poll.sleep(5000);
       }
       const game = current as Game | null;
-      if (game) await finishGame(game, reason);
+      if (game) await endGame(game, reason);
+    }
+    // Every ended game's video is made before exiting, the recovered ones too, then the analysis.
+    await recovering;
+    if (finalizing) {
+      log("Saving the video of the last game…");
+      await finalizing;
     }
     if (analysis) {
       if (machine.analyzeOnStop)
@@ -643,6 +1061,9 @@ export async function runCompanion(options: CompanionOptions): Promise<number> {
     fail(`Companion error: ${errorText(error)}`);
   } finally {
     clearInterval(controlTimer);
+    limitStop.abort();
+    await limiting;
+    await idling;
     for (const signal of signals) process.off(signal, onSignal);
     client.close();
     background.stop();
@@ -675,6 +1096,7 @@ export async function runCaptureTest(options: {
   if (!video.ffmpeg) throw new Error("ffmpeg-static has no binary here.");
   rmSync(options.dir, { recursive: true, force: true });
   mkdirSync(options.dir, { recursive: true });
+  noteHudSettings(options.dir, "start", log);
   const { encoder, attempts, listError } = await probeEncoder(video.ffmpeg, {
     fps: video.fps,
     monitor: video.monitor,

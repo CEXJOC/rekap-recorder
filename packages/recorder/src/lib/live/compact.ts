@@ -162,6 +162,12 @@ export function sessionDirName(startMs: number, champion: string, label = "") {
     .join("-");
 }
 
+/** The start (ms) in a folder name made by sessionDirName, or null. */
+export function sessionDirStartMs(name: string): number | null {
+  const m = /^(\d{4}-\d\d-\d\dT\d\d)-(\d\d)-(\d\d)Z/.exec(name);
+  return m ? Date.parse(`${m[1]}:${m[2]}:${m[3]}Z`) : null;
+}
+
 // Recorder end detection. A finished game (GameEnd already present on the
 // first poll) is not started; once recording, GameEnd or `endAfter`
 // consecutive failed polls end the session.

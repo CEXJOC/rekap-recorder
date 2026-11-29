@@ -68,6 +68,29 @@ describe("companion state machine", () => {
     expect(late.state).toBe("recording");
   });
 
+  it("records a game starting while the previous video is made", () => {
+    expect(
+      states([
+        { type: "GAME_STARTED" },
+        { type: "GAME_ENDED" },
+        { type: "GAME_STARTED" }, // the next game, during finalization
+        { type: "FINALIZED", analyze: true }, // the previous video, in the background
+        { type: "GAME_ENDED" },
+        { type: "FINALIZED", analyze: true, more: true }, // two videos were queued
+        { type: "FINALIZED", analyze: true },
+      ]),
+    ).toEqual([
+      "waiting",
+      "recording",
+      "finalizing",
+      "recording",
+      "recording",
+      "finalizing",
+      "finalizing",
+      "analyzing",
+    ]);
+  });
+
   it("stays analyzing while queued sessions remain", () => {
     expect(
       states([

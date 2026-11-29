@@ -4,6 +4,7 @@
 import https from "node:https";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { leagueInstallDir } from "./league-install";
 
 /**
  * One request to a local League API (the client's, the Riot Client's or the
@@ -100,8 +101,7 @@ export function httpsJson<T>(
 }
 
 export async function lcuConnection() {
-  const installDir =
-    process.env.LEAGUE_INSTALL_DIR ?? "C:\\Riot Games\\League of Legends";
+  const installDir = leagueInstallDir();
   const lockfilePath = path.join(installDir, "lockfile");
 
   let lockfile: string;
@@ -109,7 +109,7 @@ export async function lcuConnection() {
     lockfile = await readFile(lockfilePath, "utf8");
   } catch {
     throw new Error(
-      `League Client lockfile not found at ${lockfilePath}. Start the League client or set LEAGUE_INSTALL_DIR.`,
+      `League Client lockfile not found at ${lockfilePath}. Start the League client, or set LEAGUE_INSTALL_DIR to League's folder.`,
     );
   }
 

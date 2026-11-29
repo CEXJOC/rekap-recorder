@@ -3,7 +3,7 @@
 // losslessly to ONE screen.mp4 per session and described in screen.json.
 import {
   ANALYSIS_TRACK_MANIFEST,
-  ANALYSIS_TRACK_FPS,
+  trackFps,
   analysisClockCommand,
   analysisSegmentFile,
   clockCommandReplies,
@@ -202,6 +202,30 @@ export function desktopDuplicationReset(stderr: string) {
   );
 }
 
+/** A capture problem worth showing (not fatal): stopped and restarting in `waitSeconds`, or restarted after `gapSeconds` of frozen frame. */
+export type CaptureNotice =
+  | { kind: "stopped"; error: string; waitSeconds: number }
+  | { kind: "resumed"; error: string; gapSeconds: number };
+
+/**
+ * Whether the game clock has started: the Live Client holds it at its
+ * loading-screen value (0.04 s on 2026-10-29) until the game begins, and a
+ * recording started mid-game reads 1 s or more at once. Before, a capture gap
+ * (the loading-screen-to-game switch above) costs no second of the game.
+ */
+export function gameClockStarted(samples: readonly { gameTime: number }[]) {
+  const last = samples.at(-1);
+  return !!last && (last.gameTime >= 1 || last.gameTime > samples[0].gameTime);
+}
+
+/** A notice as the recorder's status shows it, in French like its other messages; the log keeps ffmpeg's detail. */
+export function captureNoticeText(notice: CaptureNotice) {
+  const seconds = (value: number) => value.toFixed(1).replace(".0", "").replace(".", ",");
+  return notice.kind === "stopped"
+    ? `La capture d’écran s’est arrêtée ; Rekap la relance dans ${seconds(notice.waitSeconds)} s.`
+    : `La capture d’écran a été coupée ${seconds(notice.gapSeconds)} s puis a repris : la vidéo montre une image figée pendant ce temps.`;
+}
+
 /**
  * Records the desktop until stop(). Capture is only restarted when the
  * ffmpeg process has actually exited (display mode change, driver reset,
@@ -224,7 +248,7 @@ export class ScreenRecorder {
     private readonly dir: string,
     private readonly log: Log,
     /** Capture problems worth showing in the status (not fatal). */
-    private readonly onNotice: (message: string) => void = () => {},
+    private readonly onNotice: (notice: CaptureNotice) => void = () => {},
   ) {
     this.recording = {
       encoder: settings.encoder,
@@ -253,7 +277,7 @@ export class ScreenRecorder {
           version: "analysis-track-0.1",
           status: "EXPERIMENTAL",
           admission: "EVALUATION_ONLY",
-          fps: ANALYSIS_TRACK_FPS,
+          fps: trackFps(this.recording.analysisProfile),
           width: 1920, height: 1080,
           profile: this.recording.analysisProfile,
           clockVerified: false,
@@ -421,9 +445,11 @@ export class ScreenRecorder {
           `Screen capture running (${this.recording.encoder}, ${this.recording.fps} fps, ffmpeg pid ${child.pid}) into ${segment.file}`,
         );
         if (previous?.error && previous.endedAtMs !== null)
-          this.onNotice(
-            `Screen capture was interrupted for ${((segment.startedAtMs - previous.endedAtMs) / 1000).toFixed(1)} s and restarted (${previous.error}). The video shows a frozen frame for that time.`,
-          );
+          this.onNotice({
+            kind: "resumed",
+            error: previous.error,
+            gapSeconds: (segment.startedAtMs - previous.endedAtMs) / 1000,
+          });
       }
     });
     child.stdout?.on("data", (chunk: Buffer) =>
@@ -479,9 +505,8 @@ export class ScreenRecorder {
           Math.min(this.failures, RESTART_DELAYS_MS.length - 1)
         ];
       this.failures++;
-      const message = `Screen capture stopped (${segment.error}); restarting it in ${wait / 1000} s.`;
-      this.log(message);
-      this.onNotice(message);
+      this.log(`Screen capture stopped (${segment.error}); restarting it in ${wait / 1000} s.`);
+      this.onNotice({ kind: "stopped", error: segment.error, waitSeconds: wait / 1000 });
       this.restartTimer = setTimeout(() => {
         this.restartTimer = null;
         if (!this.stopping) this.spawnSegment(index + 1);
@@ -620,8 +645,10 @@ async function inspectSegment(
   };
 }
 
-type Checked = {
+export type Checked = {
   ok: boolean;
+  /** ffmpeg's exit code for the last decode tried. */
+  code: number | null;
   decoded: number | null;
   duration: number | null;
   width: number | null;
@@ -630,11 +657,13 @@ type Checked = {
 
 /**
  * Decodes the whole file once (GPU decoder when available, else CPU) and
- * reads its length: proof that it plays to the end.
+ * reads its length: proof that it plays to the end. `signal` stops it
+ * (never ok then).
  */
-async function checkDecodes(ffmpeg: string, file: string): Promise<Checked> {
+export async function checkDecodes(ffmpeg: string, file: string, signal?: AbortSignal): Promise<Checked> {
   let checked: Checked = {
     ok: false,
+    code: null,
     decoded: null,
     duration: null,
     width: null,
@@ -643,12 +672,15 @@ async function checkDecodes(ffmpeg: string, file: string): Promise<Checked> {
   for (const hardware of [true, false]) {
     const result = await run(ffmpeg, buildDecodeCheckArgs(file, hardware), {
       timeoutMs: 60 * 60_000,
+      signal,
     });
+    if (signal?.aborted) break;
     const decoded = lastProgressSeconds(result.stdout);
     const duration = parseDuration(result.stderr);
     const size = parseVideoSize(result.stderr);
     checked = {
       ok: result.code === 0 && decodesFully(decoded, duration),
+      code: result.code,
       decoded,
       duration,
       width: size?.width ?? null,

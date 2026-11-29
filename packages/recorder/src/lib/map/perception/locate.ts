@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { decodePng, FloatImage, gray, Raster, resample } from "./raster";
+import { crop, decodePng, FloatImage, gray, medianImage, Raster, resample } from "./raster";
 
 // Minimap location by multi-scale normalized cross-correlation of a terrain
 // reference against a temporal median of the bottom-right of the screen.
@@ -196,4 +196,66 @@ export function locateMinimap(
     size: best.size,
     score: best.score,
   };
+}
+
+export type MinimapSide = "LEFT" | "RIGHT";
+
+/**
+ * A corner scoring this is the minimap without looking at the other: own
+ * games' minimaps score 0.66–0.70 and the empty corner at most 0.28 (11
+ * games, 2026-10-21; replays 0.68–0.71).
+ */
+export const SURE_MINIMAP_SCORE = 0.6;
+
+/**
+ * One frame, no median, from this score shows the minimap. On 377 web images
+ * (2026-11-02; those from 0.34 to 0.55 read by eye) the best without one
+ * scored 0.42, and full-screen minimaps from 0.49. A browser page showing a
+ * game's minimap passes too.
+ */
+export const ONE_FRAME_MINIMAP_SCORE = 0.45;
+
+/**
+ * The minimap on full screens of one recording: the terrain searched in the
+ * temporal median of the bottom-right (x from 45% of the width, y from 35%
+ * of the height) and of the bottom-left (x up to 55%) where a minimap flipped
+ * in the game's settings sits. `first` is searched first and kept at once
+ * from SURE_MINIMAP_SCORE; otherwise both sides are scored and the better
+ * one of at least `minScore` wins, `first` on a tie, so that a game scene
+ * passing `minScore` in one corner never hides the minimap in the other.
+ * `found` is null when neither side reaches `minScore`; `best` is the best
+ * score seen.
+ */
+export function locateMinimapOnScreen(
+  frames: Raster[],
+  options: { first?: MinimapSide; minScore: number },
+): { found: (LocateResult & { side: MinimapSide }) | null; best: number } {
+  const { width, height } = frames[0];
+  const top = Math.round(height * 0.35);
+  const sides: MinimapSide[] =
+    options.first === "LEFT" ? ["LEFT", "RIGHT"] : ["RIGHT", "LEFT"];
+  let kept: (LocateResult & { side: MinimapSide }) | null = null;
+  for (const side of sides) {
+    const x = side === "RIGHT" ? Math.round(width * 0.45) : 0;
+    const w = side === "RIGHT" ? width - x : Math.round(width * 0.55);
+    let found: LocateResult | null = null;
+    try {
+      found = locateMinimap(
+        medianImage(frames.map((f) => crop(f, x, top, w, height - top))),
+        {
+          minSize: height * 0.12,
+          maxSize: height * 0.6,
+          offsetX: x,
+          offsetY: top,
+        },
+      );
+    } catch {
+      // Its only error: no terrain-like candidate at all on this side (a
+      // flat crop); the other side is still searched.
+    }
+    if (found && (!kept || found.score > kept.score)) kept = { ...found, side };
+    if (kept && kept.score >= SURE_MINIMAP_SCORE) break;
+  }
+  const best = kept?.score ?? 0;
+  return { found: kept && best >= options.minScore ? kept : null, best };
 }

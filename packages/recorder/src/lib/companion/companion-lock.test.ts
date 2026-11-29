@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { claimCompanionLock } from "./companion-lock";
+import { claimCompanionLock, companionLockHolder, lockFileAgeMs } from "./companion-lock";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -46,4 +46,15 @@ it("takes over a lock not renewed lately, and never removes another's lock", () 
   writeFileSync(file, JSON.stringify({ pid: 606, startedAt: "now" }));
   if ("release" in stale) stale.release();
   expect(JSON.parse(readFileSync(file, "utf8")).pid).toBe(606);
+});
+
+it("names the live holder without taking the lock, and nobody for a gone or stale one", () => {
+  const file = lockIn();
+  expect(companionLockHolder(file, { isAlive: () => true, ageMs: lockFileAgeMs })).toBeNull();
+  writeFileSync(file, `${JSON.stringify({ pid: 4242, startedAt: "2026-10-29T20:20:00.737Z" })}\n`);
+  expect(companionLockHolder(file, { isAlive: (pid) => pid === 4242, ageMs: lockFileAgeMs })).toEqual({ pid: 4242, startedAt: "2026-10-29T20:20:00.737Z" });
+  // Read only: the file is still the holder's.
+  expect(JSON.parse(readFileSync(file, "utf8")).pid).toBe(4242);
+  expect(companionLockHolder(file, { isAlive: () => false, ageMs: lockFileAgeMs })).toBeNull();
+  expect(companionLockHolder(file, { isAlive: () => true, ageMs: () => 10 * 60_000 })).toBeNull();
 });

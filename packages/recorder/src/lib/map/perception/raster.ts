@@ -12,7 +12,10 @@ export type FloatImage = {
 
 export function blank(width: number, height: number, rgb = [0, 0, 0]): Raster {
   const data = new Uint8Array(width * height * 3);
-  for (let p = 0; p < width * height; p++) data.set(rgb, p * 3);
+  // A new array is already black: filling it pixel by pixel took 2.3 s of
+  // the main pass's 55 s on 300 frames (2026-10-25).
+  if (rgb.some((c) => c))
+    for (let p = 0; p < width * height; p++) data.set(rgb, p * 3);
   return { width, height, data };
 }
 
@@ -24,6 +27,20 @@ export function crop(
   height: number,
 ): Raster {
   const out = blank(width, height);
+  // Whole pixel rows at once; a fractional place or size keeps the per-pixel
+  // copy below, whose rounding differs.
+  if ([x, y, width, height].every(Number.isInteger)) {
+    const c0 = Math.max(0, -x),
+      c1 = Math.min(width, r.width - x);
+    if (c1 <= c0) return out;
+    for (let row = 0; row < height; row++) {
+      const sy = y + row;
+      if (sy < 0 || sy >= r.height) continue;
+      const s = (sy * r.width + x + c0) * 3;
+      out.data.set(r.data.subarray(s, s + (c1 - c0) * 3), (row * width + c0) * 3);
+    }
+    return out;
+  }
   for (let row = 0; row < height; row++) {
     const sy = y + row;
     if (sy < 0 || sy >= r.height) continue;
@@ -37,6 +54,19 @@ export function crop(
       out.data[d + 2] = r.data[s + 2];
     }
   }
+  return out;
+}
+
+/** A copy of `r`, black outside `area` (whole pixels, clipped to the image). */
+export function keepOnly(r: Raster, area: { x: number; y: number; width: number; height: number }): Raster {
+  const out = blank(r.width, r.height);
+  const x0 = Math.max(0, Math.round(area.x)),
+    x1 = Math.min(r.width, Math.round(area.x + area.width));
+  const y0 = Math.max(0, Math.round(area.y)),
+    y1 = Math.min(r.height, Math.round(area.y + area.height));
+  if (x1 <= x0) return out;
+  for (let y = y0; y < y1; y++)
+    out.data.set(r.data.subarray((y * r.width + x0) * 3, (y * r.width + x1) * 3), (y * r.width + x0) * 3);
   return out;
 }
 
@@ -81,6 +111,55 @@ export function resample(
   const horizontal = boxWeights(img.width, width);
   const vertical = boxWeights(img.height, height);
   const tmp = new Float32Array(width * img.height * ch);
+  // Three channels and boxes of at most three pixels (halving: two, three
+  // where the size is odd): the same products added in the same order as the
+  // loops below, unrolled (2026-11-28).
+  const small = (boxes: { weights: number[] }[]) => boxes.every((b) => b.weights.length >= 1 && b.weights.length <= 3);
+  if (ch === 3 && small(horizontal) && small(vertical)) {
+    const d = img.data,
+      W = img.width;
+    for (let y = 0; y < img.height; y++)
+      for (let x = 0; x < width; x++) {
+        const { start, weights } = horizontal[x];
+        const i = (y * W + start) * 3,
+          o = (y * width + x) * 3,
+          w0 = weights[0];
+        if (weights.length === 1) {
+          tmp[o] = 0 + d[i] * w0;
+          tmp[o + 1] = 0 + d[i + 1] * w0;
+          tmp[o + 2] = 0 + d[i + 2] * w0;
+        } else if (weights.length === 2) {
+          const w1 = weights[1];
+          tmp[o] = 0 + d[i] * w0 + d[i + 3] * w1;
+          tmp[o + 1] = 0 + d[i + 1] * w0 + d[i + 4] * w1;
+          tmp[o + 2] = 0 + d[i + 2] * w0 + d[i + 5] * w1;
+        } else {
+          const w1 = weights[1],
+            w2 = weights[2];
+          tmp[o] = 0 + d[i] * w0 + d[i + 3] * w1 + d[i + 6] * w2;
+          tmp[o + 1] = 0 + d[i + 1] * w0 + d[i + 4] * w1 + d[i + 7] * w2;
+          tmp[o + 2] = 0 + d[i + 2] * w0 + d[i + 5] * w1 + d[i + 8] * w2;
+        }
+      }
+    const out = new Float32Array(width * height * 3);
+    const row = width * 3;
+    for (let y = 0; y < height; y++) {
+      const { start, weights } = vertical[y];
+      const r0 = start * row,
+        o = y * row,
+        w0 = weights[0];
+      if (weights.length === 1) for (let k = 0; k < row; k++) out[o + k] = 0 + tmp[r0 + k] * w0;
+      else if (weights.length === 2) {
+        const w1 = weights[1];
+        for (let k = 0; k < row; k++) out[o + k] = 0 + tmp[r0 + k] * w0 + tmp[r0 + row + k] * w1;
+      } else {
+        const w1 = weights[1],
+          w2 = weights[2];
+        for (let k = 0; k < row; k++) out[o + k] = 0 + tmp[r0 + k] * w0 + tmp[r0 + row + k] * w1 + tmp[r0 + 2 * row + k] * w2;
+      }
+    }
+    return { width, height, channels: 3, data: out };
+  }
   for (let y = 0; y < img.height; y++)
     for (let x = 0; x < width; x++) {
       const { start, weights } = horizontal[x];

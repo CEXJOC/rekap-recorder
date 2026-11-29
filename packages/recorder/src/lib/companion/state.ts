@@ -1,11 +1,15 @@
 // Companion lifecycle, as a pure reducer (side effects live in companion.ts):
 //
 //   waiting ──game starts──▶ recording ──game ends / stop──▶ finalizing
-//      ▲                                                        │
+//      ▲                         ▲                              │
+//      │                         └──────next game starts────────┤
 //      └──── done ◀── analyzing (minimap, optional) ◀───────────┘
 //
-// Recording is the foreground state. One economical analysis worker may
-// continue alongside it. A stop request finishes the current step.
+// Recording is the foreground state. A finished game's video is made in the
+// background, so a game starting meanwhile is recorded from its start
+// (2026-10-29: an ARAM was picked up 13 min late behind a 16.5 min
+// finalization). One economical analysis worker may continue alongside it.
+// A stop request finishes the current step.
 import { CompanionState } from "./status";
 
 export type Machine = {
@@ -20,7 +24,8 @@ export type CompanionEvent =
   | { type: "GAME_STARTED" }
   | { type: "GAME_ENDED" }
   | { type: "ANALYSIS_REQUESTED" }
-  | { type: "FINALIZED"; analyze: boolean }
+  /** `more`: other finished games still wait for their video. */
+  | { type: "FINALIZED"; analyze: boolean; more?: boolean }
   | { type: "ANALYSIS_FINISHED"; more: boolean }
   | { type: "STOP_REQUESTED"; analyze: boolean };
 
@@ -41,13 +46,14 @@ export function transition(m: Machine, event: CompanionEvent): Machine {
     case "ANALYSIS_REQUESTED":
       return !m.stopping && m.state === "waiting" ? {...m, state:"analyzing"} : m;
     case "GAME_STARTED":
-      return !m.stopping && (m.state === "waiting" || m.state === "analyzing")
+      return !m.stopping && m.state !== "recording"
         ? { ...m, state: "recording" }
         : m;
     case "GAME_ENDED":
       return m.state === "recording" ? { ...m, state: "finalizing" } : m;
     case "FINALIZED":
-      if (m.state !== "finalizing") return m;
+      // Done while the next game records, or before another game's video.
+      if (m.state !== "finalizing" || event.more) return m;
       return event.analyze ? { ...m, state: "analyzing" } : idle(m);
     case "ANALYSIS_FINISHED":
       if (m.state !== "analyzing") return m;

@@ -3,6 +3,7 @@
 // least every heartbeat so a stale `updatedAt` means the companion is gone.
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { z } from "zod";
+import { WAIT_REASONS } from "./post-game";
 
 export const COMPANION_STATES = [
   "waiting",
@@ -33,6 +34,12 @@ export const companionStatusSchema = z.object({
   automatic: z.boolean().optional(),
   accountId: z.string().optional(),
   analysisSession: z.string().nullable().optional(),
+  /** ISO time the next game the analysis server could not take is sent again; null when none waits. */
+  analysisRetryAt: z.string().nullable().optional(),
+  /** Why it waits (post-game.ts WAIT_REASONS), for the page's line. */
+  analysisRetryWhy: z.enum(WAIT_REASONS).nullable().optional(),
+  /** Ended game whose video is being made, also while the next game records. */
+  finalizingSession: z.string().nullable().optional(),
 });
 export type CompanionStatus = z.infer<typeof companionStatusSchema>;
 

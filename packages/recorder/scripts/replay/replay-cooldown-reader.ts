@@ -22,7 +22,7 @@ import {
   SUMMONER_SPELLS,
 } from "../../src/lib/replay/cooldowns";
 import { Box } from "../../src/lib/replay/queue";
-import { hasGameFile, readGameFile } from "../common/game-files";
+import { hasGameFile, readGameFile } from "../common/game-read";
 import { pngRaster } from "./replay-client";
 
 export type Capture = {

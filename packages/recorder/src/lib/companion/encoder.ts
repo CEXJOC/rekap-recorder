@@ -2,6 +2,7 @@ import {
   analysisTrackGraph,
   analysisTrackOutputArgs,
   analysisSegmentFile,
+  maskedTrackOutputArgs,
   type AnalysisTrackClock,
   type AnalysisTrackProfile,
 } from "./analysis-track";
@@ -131,7 +132,7 @@ export function buildCaptureArgs(settings: CaptureSettings, output: string) {
     ...encoderArgs(settings),
     ...argv("-f matroska -cluster_time_limit 1000 -flush_packets 1"),
     ...["-y", output],
-    ...(profile ? analysisTrackOutputArgs(analysisSegmentFile(output)) : []),
+    ...(profile ? (profile.track === "masked" ? maskedTrackOutputArgs(analysisSegmentFile(output)) : analysisTrackOutputArgs(analysisSegmentFile(output))) : []),
   ];
 }
 

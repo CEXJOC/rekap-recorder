@@ -6,10 +6,13 @@ import { readdirSync } from "node:fs";
 import path from "node:path";
 import ffmpegPath from "ffmpeg-static";
 import { decodePng, Raster } from "../../src/lib/map/perception/raster";
+import { parseSession } from "../../src/lib/replay/session";
 import { replayProcesses } from "../../src/lib/replay/queue";
 import { comparePatch } from "../../src/lib/riot/patch";
 import { lcuRequest, ReplayMetadataSeed, replayRequest, riotClientRequest } from "../dataset/replay";
-import { readGameFile } from "../common/game-files";
+import { readGameFile } from "../common/game-read";
+import { installedGameVersion, riotClientPath } from "../../src/lib/companion/league-install";
+export { installedGameVersion };
 
 export const sleep = (ms: number) =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -68,9 +71,7 @@ export async function startLeagueClient(): Promise<string> {
     throw new Error("a game is running: the Riot Client is left alone");
   await run("taskkill", ["/IM", "RiotClientServices.exe", "/T", "/F"]).catch(() => {});
   await sleep(5000);
-  const riot =
-    process.env.RIOT_CLIENT_PATH ||
-    "C:/Riot Games/Riot Client/RiotClientServices.exe";
+  const riot = riotClientPath();
   const child = spawn(
     riot,
     ["--launch-product=league_of_legends", "--launch-patchline=live", "--allow-direct-launch"],
@@ -113,6 +114,22 @@ export async function restartLeagueClient(): Promise<string> {
   }
   await sleep(5000);
   return startLeagueClient();
+}
+
+/**
+ * Quits a League client the queue found closed, once its recording period is
+ * over (replay-queue.ts): through its API only, never while someone used the
+ * PC in the last `idleSeconds`, a game runs or the client is busy. Says what
+ * happened.
+ */
+export async function quitLeagueClient(idleSeconds: number): Promise<string> {
+  if (!(await leagueClientAppears(0))) return "it was not running";
+  if ((await userIdleSeconds().catch(() => 0)) < idleSeconds) return "left open: someone is using the PC";
+  if ((await gameProcessIds()).length) return "left open: a game is running";
+  const phase = await lcuRequest<string>("/lol-gameflow/v1/gameflow-phase").catch(() => null);
+  if (phase && BUSY.has(phase)) return `left open: the client is busy (${phase})`;
+  await lcuRequest("/process-control/v1/process/quit", "POST").catch(() => {});
+  return (await leagueClientGone(60_000)) ? "closed" : "left open: it did not quit";
 }
 
 export async function replayApiUp() {
@@ -268,6 +285,9 @@ public static class RiftWindow {
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
   [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+  [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+  [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
   static void Send(ushort scan, bool up) {
     var input = new INPUT();
     input.type = 1;
@@ -327,6 +347,13 @@ public static class RiftWindow {
     GetLastInputInfo(ref info);
     return (((uint)Environment.TickCount - info.dwTime) / 1000).ToString();
   }
+  // "<SM_REMOTESESSION> <WTSConnectState>" of this process's session: non-zero
+  // over Remote Desktop; 0 active, 4 disconnected (launch-guard.ts parseSession).
+  public static string Session() {
+    IntPtr buffer; int bytes; int state = -1;
+    if (WTSQuerySessionInformation(IntPtr.Zero, -1, 8, out buffer, out bytes)) { state = Marshal.ReadInt32(buffer); WTSFreeMemory(buffer); }
+    return GetSystemMetrics(0x1000) + " " + state;
+  }
 }
 "@
 `;
@@ -341,6 +368,27 @@ export const pressKeys = (scancodes: number[]) =>
 /** Seconds since someone last used the keyboard or mouse of this PC. */
 export const userIdleSeconds = async () =>
   Number(await runUser32("IdleSeconds()"));
+
+/** Whether this Windows session is used over Remote Desktop or disconnected (launch-guard.ts). */
+export const windowsSession = async () => parseSession(await runUser32("Session()").catch(() => ""));
+
+/**
+ * When Vanguard's service (vgc) stopped in the last `hours`, from the Windows
+ * System log: Service Control Manager's 7023 (ended with an error, at League
+ * starts during VAN 216 on 2026-10-06), 7031 and 7034 (ended unexpectedly,
+ * 2026-11-07 and 08). By service name, whatever Windows' language.
+ */
+export async function vanguardStops(hours: number): Promise<number[]> {
+  const script = [
+    `$since = (Get-Date).AddHours(-${Math.max(1, Math.round(hours))})`,
+    "Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7023, 7031, 7034; StartTime = $since } -ErrorAction SilentlyContinue |",
+    "  Where-Object { $_.Properties[0].Value -eq 'vgc' } | ForEach-Object { $_.TimeCreated.ToUniversalTime().ToString('o') }",
+    // No event found is an error for Get-WinEvent, and would fail the call.
+    "exit 0",
+  ].join("\n");
+  const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]);
+  return out.split(/\r?\n/).map((l) => Date.parse(l.trim())).filter((t) => !Number.isNaN(t));
+}
 
 async function runInGame(call: string) {
   const game = await replayRequest<{ processID?: number }>("/replay/game");

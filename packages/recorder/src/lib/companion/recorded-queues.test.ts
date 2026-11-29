@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { LiveClient } from "../live/session";
-import { recordedGame, recordedQueuesOnly } from "./recorded-queues";
+import { liveGameKey, recordedGame, recordedQueuesOnly } from "./recorded-queues";
 
 const sr = { gameMode: "CLASSIC", mapNumber: 11 };
 const aram = { gameMode: "ARAM", mapNumber: 12 };
@@ -124,4 +124,53 @@ it("hides other queues from the recorder and asks the queue once per game", asyn
   expect(lines).toEqual([
     "Not recording this game: queue 450 is not Solo/Duo, Flex or Draft.",
   ]);
+});
+
+it("asks again when another game answers with no empty poll between (an ARAM after a long finalization)", async () => {
+  const ranked = [{ riotId: "Me#EUW", championName: "Lucian" }, { riotId: "Them#EUW", championName: "Nami" }];
+  const mayhem = [{ riotId: "Me#EUW", championName: "Zilean" }, { riotId: "Other#EUW", championName: "Pyke" }];
+  const payloads: object[] = [
+    { gameData: sr, allPlayers: ranked },
+    { gameData: sr, allPlayers: ranked },
+    { gameData: { gameMode: "KIWI", mapNumber: 12 }, allPlayers: mayhem },
+    { gameData: { gameMode: "KIWI", mapNumber: 12 }, allPlayers: mayhem },
+  ];
+  const queues = [420, 2400];
+  const getQueue = vi.fn(async () => queues.shift() ?? null);
+  const live = {
+    url: new URL("https://127.0.0.1:2999/liveclientdata/allgamedata"),
+    getJson: async () => payloads.shift() ?? null,
+    close: () => {},
+  } as unknown as LiveClient;
+  const client = recordedQueuesOnly(live, getQueue);
+  const seen = [];
+  for (let i = 0; i < 4; i++) seen.push(await client.getJson(1000));
+  expect(seen.map((r) => r !== null)).toEqual([true, true, false, false]);
+  expect(getQueue).toHaveBeenCalledTimes(2);
+  // The order of the players does not make another game.
+  expect(liveGameKey({ allPlayers: [...ranked].reverse() })).toBe(liveGameKey({ allPlayers: ranked }));
+  expect(liveGameKey({})).toBe("");
+});
+
+it("says why a game goes unrecorded when the League client cannot be asked, and stops once it answers", async () => {
+  const getQueue = vi
+    .fn<() => Promise<number | null>>()
+    .mockRejectedValueOnce(new Error("League Client lockfile not found at C:/Riot Games/League of Legends/lockfile."))
+    .mockRejectedValueOnce(new Error("still not found"))
+    .mockResolvedValue(420);
+  const log = vi.fn();
+  const unreachable = vi.fn();
+  const payload = { gameData: sr };
+  const client = recordedQueuesOnly(
+    { url: new URL("https://127.0.0.1:2999/liveclientdata/allgamedata"), getJson: async () => payload, close: () => {} },
+    getQueue,
+    log,
+    unreachable,
+  );
+  expect(await client.getJson(1000)).toBeNull();
+  expect(await client.getJson(1000)).toBeNull();
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("lockfile not found at C:/Riot Games"));
+  expect(unreachable.mock.calls).toEqual([["League Client lockfile not found at C:/Riot Games/League of Legends/lockfile."]]);
+  expect(await client.getJson(1000)).toBe(payload);
+  expect(unreachable.mock.calls.at(-1)).toEqual([null]);
 });
