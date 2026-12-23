@@ -9,6 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { recordedQueuesOnly } from "../companion/recorded-queues";
+vi.mock("../companion/league-install", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../companion/league-install")>()),
+  installedGameVersion: () => "16.24.8469498+branch.releases-16-24",
+}));
 import {
   LiveClient,
   parseLiveUrl,
@@ -181,6 +185,7 @@ describe("live session loop", () => {
       readFileSync(join(session!.dir, "meta.json"), "utf8"),
     );
     expect(meta.source).toBe("http://127.0.0.1:2998");
+    expect(meta.gameVersion).toBe("16.24.8469498");
     expect(JSON.stringify(meta)).not.toContain("x".repeat(300)); // tooltips dropped
     const { samples, skipped } = readSamples(session!.dir);
     expect(skipped).toBe(0);

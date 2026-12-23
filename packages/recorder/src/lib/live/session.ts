@@ -15,6 +15,7 @@ import {
 import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { join, resolve } from "node:path";
+import { installedGameVersion } from "../companion/league-install";
 import {
   compactSample,
   parsePayload,
@@ -112,6 +113,9 @@ export class Stopper {
     });
   }
 }
+
+/** The installed game's version without its branch name ("16.24.8469498"): it names the season until Riot's match arrives. */
+const clientVersion = () => installedGameVersion()?.split("+")[0] ?? null;
 
 export type EndReason = "GAME_END" | "CONNECTION_LOST" | "INTERRUPTED";
 export type LiveSessionInfo = {
@@ -225,7 +229,7 @@ export async function recordLiveSession(
           mkdirSync(dir, { recursive: true });
           writeFileSync(
             join(dir, "meta.json"),
-            `${JSON.stringify({ recordedAt: new Date(sample.t).toISOString(), source: client.url.origin, payload: stripLongText(raw) }, null, 2)}\n`,
+            `${JSON.stringify({ recordedAt: new Date(sample.t).toISOString(), source: client.url.origin, gameVersion: clientVersion(), payload: stripLongText(raw) }, null, 2)}\n`,
           );
           samplesFd = openSync(join(dir, "samples.ndjson"), "a");
           info = {

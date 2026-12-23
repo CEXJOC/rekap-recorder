@@ -104,6 +104,16 @@ export type ReplayMetadataSeed = {
  */
 export class ReplayServiceUnreachable extends Error {}
 
+/**
+ * Riot's limit of replay downloads is reached: the client answers
+ * "maxLimitReached" to every download it is asked for, whatever the game (50
+ * recordings a day on DEPLA, 2026-12-19 to 21, then refusals until a little
+ * after midnight UTC). Neither the game's fault nor the client's.
+ */
+export class ReplayLimitReached extends Error {}
+
+/** How long "maxLimitReached" may last after a download was asked for: it may be the answer to an earlier request. */
+export const LIMIT_MS = 15_000;
 /** How long a replay may stay in "checking" before the client is blamed. */
 export const CHECKING_MS = 60_000;
 /** How long a replay gets to download (23 s for EUW1_8007185197). */
@@ -143,8 +153,9 @@ async function replayFileExists(gameId: string) {
 /**
  * Makes a replay watchable: creates the client's metadata when it has none,
  * asks for the download and waits for "watch". Throws ReplayServiceUnreachable
- * when the replay stays in "checking", and an error that says "incompatible"
- * or "not downloadable" when the replay itself cannot be watched.
+ * when the replay stays in "checking", ReplayLimitReached when Riot's download
+ * limit refuses it, and an error that says "incompatible" or "not
+ * downloadable" when the replay itself cannot be watched.
  *
  * The client goes on answering "watch" for a replay whose file was deleted
  * (the queue deletes it after each recording): opening it then starts nothing,
@@ -176,6 +187,7 @@ export async function ensureReplayDownloaded(
 
   const started = client.now();
   let asked = false;
+  let askedAt = started;
   let lookedAgain = false;
   let checkingSince: number | null = null;
   let lastError: unknown;
@@ -190,6 +202,10 @@ export async function ensureReplayDownloaded(
           ? `Replay ${gameId} became incompatible while downloading.`
           : `Replay ${gameId} is incompatible with the installed League patch.`,
       );
+    const limited = state === "maxlimitreached";
+    const limitReached = () =>
+      new ReplayLimitReached(`Replay ${gameId}: Riot's limit of replay downloads is reached (state: ${state}).`);
+    if (limited && asked && client.now() - askedAt >= LIMIT_MS) throw limitReached();
     if (state === "checking") {
       checkingSince ??= client.now();
       if (client.now() - checkingSince >= CHECKING_MS)
@@ -205,9 +221,13 @@ export async function ensureReplayDownloaded(
         await client.request(`/lol-replays/v1/rofls/${gameId}/watch`, "POST", {});
         lookedAgain = true;
       }
-    } else if (state === "download" && !asked) {
-      await client.request(`/lol-replays/v1/rofls/${gameId}/download`, "POST", {});
+    } else if ((state === "download" || limited) && !asked) {
+      // A refusal of an earlier day is asked again: the limit may be over.
+      await client.request(`/lol-replays/v1/rofls/${gameId}/download`, "POST", {}).catch((error) => {
+        throw limited ? limitReached() : error;
+      });
       asked = true;
+      askedAt = client.now();
     } else if (!asked && !PASSING.has(state))
       throw new Error(
         `Replay ${gameId} is not downloadable/watchable (state: ${state || "unknown"}).`,

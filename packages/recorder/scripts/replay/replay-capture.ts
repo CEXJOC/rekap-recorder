@@ -16,7 +16,7 @@ import { locateMinimap, LocateResult } from "../../src/lib/map/perception/locate
 import { crop, Raster, rasterPng } from "../../src/lib/map/perception/raster";
 import { baseLight, fogSide } from "../../src/lib/replay/fog";
 import { panelGaps, showsPanel } from "../../src/lib/replay/panel";
-import { findSelectedPanel, type SelectionSample } from "../../src/lib/replay/selection";
+import { findSelectedPanel, replayPlayerName, selectPlayer, type SelectionSample } from "../../src/lib/replay/selection";
 import { fitFramesArgs, pngSize, screenFit, type AnchoredBox } from "../../src/lib/companion/screen-fit";
 import { readDisplay, REPLAY_DISPLAY, sameDisplay, withDisplay, type Display } from "../../src/lib/replay/replay-display";
 import { leagueInstallDir } from "../../src/lib/companion/league-install";
@@ -49,6 +49,7 @@ import {
   assertCurrentReplayAccount,
   ReplayRecording,
   replayRequest,
+  ReplayLimitReached,
   ReplayServiceUnreachable,
   waitFor,
 } from "../dataset/replay";
@@ -198,6 +199,8 @@ export class SetupError extends Error {}
 export class GameError extends Error {}
 /** The League client cannot reach Riot's replay service: it is started again. */
 export class ClientError extends Error {}
+/** Riot's limit of replay downloads is reached: the queue waits, and no game is blamed. */
+export class LimitError extends Error {}
 /** The game stopped advancing during a recording. */
 export class StallError extends Error {
   constructor(
@@ -1004,19 +1007,22 @@ async function checkSelection(
   const off = await recordPng(path.join(workDir, "select-off"), start, SELECTION_CHECK_AT, rate, "selection check");
   // The game answers with the player's name, but may not accept that name
   // back: asked for "你噶博弈" it selected nobody, asked for "Orianna" it
-  // answered "你噶博弈" (2026-10-13). So the player is selected by champion
-  // name only (unique in a Summoner's Rift game). The Riot ID fallback went
-  // with the pseudonymized games (2026-10-20, doc/tasks/share-pseudonymization.md):
-  // shared match files no longer hold it.
-  const selectBy = player.championName;
-  const selection = selectBy ? await select(selectBy) : "";
+  // answered "你噶博弈" (2026-10-13). So the champion's name comes first
+  // (unique in a Summoner's Rift game), several times, then the name this
+  // replay shows. Shared match files hold no name since 2026-10-20
+  // (doc/tasks/share-pseudonymization.md): it is read from the open replay,
+  // and stays out of the log and of capture.json.
+  const { selection, selectBy, by, tries } = await selectPlayer(player.championName, select, async () =>
+    replayPlayerName(await replayRequest("/liveclientdata/playerlist"), player.teamId, player.championName),
+  );
+  if (selection && tries > 1) log(`selection check: ${player.championName} selected on try ${tries} (by ${by})`);
   const check: SelectionCheck = { ok: false, at: SELECTION_CHECK_AT, selection, searchArea: PANEL_SEARCH_1080 };
   const fail = async (reason: string) => {
     await select("");
     log(`no player panel: ${reason}`);
     return { check: { ...check, reason } };
   };
-  if (!selection) return fail(`the game did not select ${player.championName}`);
+  if (!selection) return fail(`the game did not select ${player.championName} (${tries} tries)`);
   const on = await recordPng(path.join(workDir, "select-on"), start, SELECTION_CHECK_AT, rate, "selection check", {
     whileRecording: () => reselect(selectBy),
   });
@@ -1139,9 +1145,12 @@ export async function recordGame(
   team: Team,
   selected: Selected | null,
   id = c.matchId,
+  /** Once recorded, keeps the replay file this call downloaded and gives its path: the caller deletes it. */
+  hold?: (file: string) => void,
 ) {
   const gameId = numericGameId(c.matchId);
   const started = Date.now();
+  let recorded = false;
   const workDir = path.join(root, "replay-work", c.matchId);
   const outDir = path.join(replaysDir, id);
   await rm(workDir, { recursive: true, force: true });
@@ -1162,6 +1171,7 @@ export async function recordGame(
     // A client that does not answer is not the game's fault.
     const message = (error as Error).message;
     if (error instanceof ReplayServiceUnreachable) throw new ClientError(message);
+    if (error instanceof ReplayLimitReached) throw new LimitError(message);
     throw isGameFault(message) ? new GameError(message) : error;
   }
   try {
@@ -1385,12 +1395,16 @@ export async function recordGame(
     };
     await writeFile(path.join(outDir, "capture.json"), JSON.stringify(capture, null, 2));
     if (ownPuuid) log("desktop: finalizing capture");
+    recorded = true;
     return capture;
   } finally {
     // A folder Windows will not let go must not keep the replay open: it is
     // removed at the queue's next start.
     await rm(workDir, { recursive: true, force: true, maxRetries: 20 }).catch(() => {});
     await closeReplay();
-    if (!ownPuuid && !roflExisted && !keepRofl) await rm(rofl, { force: true }).catch(() => {});
+    if (!ownPuuid && !roflExisted && !keepRofl) {
+      if (recorded && hold) hold(rofl);
+      else await rm(rofl, { force: true }).catch(() => {});
+    }
   }
 }

@@ -72,8 +72,10 @@ export type QueueState = {
   attempts: Record<string, number>;
   lastFogTeam: Team | null;
   lastSelectedRole: Role | null;
-  /** Successful new games alternate single/paired; repairs do not advance it. */
-  captureOrder?: { nextGame: "single" | "paired"; pendingPair?: string };
+  /** The game whose other side comes next; repairs do not change it. */
+  captureOrder?: { pendingPair?: string };
+  /** The replay file the queue downloaded and keeps for that other side. */
+  heldReplay?: { matchId: string; file: string };
 };
 
 export const emptyQueueState = (): QueueState => ({
@@ -82,7 +84,7 @@ export const emptyQueueState = (): QueueState => ({
   attempts: {},
   lastFogTeam: null,
   lastSelectedRole: null,
-  captureOrder: { nextGame: "single" },
+  captureOrder: {},
 });
 
 export const otherTeam = (team: Team): Team => (team === 100 ? 200 : 100);
@@ -156,6 +158,24 @@ export function pickNext<C extends Candidate>(
   );
 }
 
+/** This PC's part of the new games when several PCs record at once: `part` 1 to `of`. */
+export type Split = { part: number; of: number };
+
+/** Reads "1/2"; null when nothing is set: this PC takes every game. */
+export function parseSplit(text: string | undefined): Split | null {
+  if (!text?.trim()) return null;
+  const found = /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(text);
+  const part = Number(found?.[1]);
+  const of = Number(found?.[2]);
+  if (!found || part < 1 || part > of)
+    throw new Error(`REPLAY_SPLIT (--split) is "${text}": write this PC's part as 1/2 on one PC and 2/2 on the other.`);
+  return { part, of };
+}
+
+/** Whether a match belongs to this PC's part: by its number, so that PCs agree without talking to each other. */
+export const inSplit = (split: Split | null, matchId: string) =>
+  !split || Number(matchId.split("_")[1]) % split.of === split.part - 1;
+
 export type CaptureChoice<C extends Candidate = Candidate> = {
   candidate: C;
   team: Team;
@@ -164,8 +184,9 @@ export type CaptureChoice<C extends Candidate = Candidate> = {
 };
 
 /**
- * One new game under one fog, then a new game under both fogs. Complete the
- * pending pair before another new game, including after a restart. Legacy
+ * Every new game under both fogs (2026-12-22): Riot allows 50 replay
+ * downloads a day, and one download gives both sides. Complete the pending
+ * pair before another new game, including after a restart. Legacy
  * unpaired games do not enter this rotation. If the pending replay expired,
  * failed or was shared, continue with the next new game.
  */
@@ -174,7 +195,9 @@ export function pickNextCapture<C extends Candidate>(
   state: QueueState,
   unavailable?: ReadonlySet<string>,
   secondPasses = true,
+  split: Split | null = null,
 ): CaptureChoice<C> | null {
+  // A pair already begun is finished here, whichever part its match is in.
   const pending = state.captureOrder?.pendingPair;
   const first = pending ? state.recorded[pending] : undefined;
   const candidate = pending ? candidates.find((c) => c.matchId === pending) : undefined;
@@ -183,7 +206,8 @@ export function pickNextCapture<C extends Candidate>(
     if (pass)
       return { candidate, team: pass.team, recordingId: pass.recordingId, secondPass: true };
   }
-  const next = pickNext(candidates, state, unavailable);
+  const mine = split ? candidates.filter((c) => inSplit(split, c.matchId)) : candidates;
+  const next = pickNext(mine, state, unavailable);
   return next
     ? { candidate: next, team: nextFogTeam(state), recordingId: next.matchId, secondPass: false }
     : null;
@@ -198,15 +222,13 @@ export function advanceCaptureOrder(
 ): void {
   // --no-second-pass pauses the rotation, including any unfinished pair.
   if (!secondPasses) return;
-  const order = state.captureOrder ?? { nextGame: "single" };
-  if (secondPass) {
-    if (order.pendingPair === matchId) state.captureOrder = { nextGame: order.nextGame };
-    return;
-  }
-  state.captureOrder = order.nextGame === "single"
-    ? { nextGame: "paired" }
-    : { nextGame: "single", pendingPair: matchId };
+  if (!secondPass) state.captureOrder = { pendingPair: matchId };
+  else if (state.captureOrder?.pendingPair === matchId) state.captureOrder = {};
 }
+
+/** The held replay file to delete now that `matchId` is recorded next (null: no game); null when there is none. */
+export const replayToDrop = (state: Pick<QueueState, "heldReplay">, matchId: string | null): string | null =>
+  state.heldReplay && state.heldReplay.matchId !== matchId ? state.heldReplay.file : null;
 
 /**
  * Several different games failing in a row point at the PC, not at the games:
@@ -228,10 +250,11 @@ export function gamesGivenBack(failing: Iterable<string>, forgiven: Set<string>)
  * again, even with --retry-failed. A replay left in "checking" is not one:
  * the League client could not reach Riot's replay service. Games failed that
  * way up to 2026-10-09 ("not downloadable/watchable (state: checking)") were
- * the client's fault and get their try back.
+ * the client's fault and get their try back. So do those refused by Riot's
+ * download limit ("state: maxlimitreached"), 309 on DEPLA up to 2026-12-22.
  */
 export const isGameFault = (reason: string) =>
-  /incompatible|not downloadable/i.test(reason) && !/state: checking/i.test(reason);
+  /incompatible|not downloadable/i.test(reason) && !/state: (checking|maxlimitreached)/i.test(reason);
 
 /**
  * Whether a Replay API failure says the API is off: the game answers on its
