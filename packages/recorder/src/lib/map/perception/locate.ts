@@ -93,6 +93,30 @@ function scoreAt(
   return variance > 1e-6 ? cross / (Math.sqrt(variance) * t.norm) : -1;
 }
 
+const NEARBY_PIXELS = 3;
+
+// The best square within NEARBY_PIXELS of one, in place and in size. The
+// search tries sizes 1% apart (3 px on a 300 px minimap) and those beside the
+// best one score almost the same, so the pictures used would decide between
+// them; they do not move the best of all the squares.
+function bestNearby(
+  img: FloatImage,
+  ii: ReturnType<typeof integrals>,
+  ref: FloatImage,
+  from: LocateResult,
+): LocateResult {
+  let best = from;
+  for (let size = from.size - NEARBY_PIXELS; size <= from.size + NEARBY_PIXELS; size++) {
+    const template = prepare(ref, size);
+    for (let y = from.y - NEARBY_PIXELS; y <= from.y + NEARBY_PIXELS; y++)
+      for (let x = from.x - NEARBY_PIXELS; x <= from.x + NEARBY_PIXELS; x++) {
+        const score = scoreAt(img, ii, template, x, y);
+        if (score > best.score) best = { x, y, size, score };
+      }
+  }
+  return best;
+}
+
 // `image`: static (median) RGB image of the search region; offsets map the
 // result back to frame coordinates. Sizes are in image pixels.
 export function locateMinimap(
@@ -102,6 +126,8 @@ export function locateMinimap(
     maxSize: number;
     offsetX?: number;
     offsetY?: number;
+    /** False: the square before the last step, within 3 px of the exact one. Replay recordings are cut with it. */
+    exact?: boolean;
   },
   ref: FloatImage = minimapReference(),
 ): LocateResult {
@@ -189,7 +215,7 @@ export function locateMinimap(
         .slice(0, level < 3 ? 3 : 1),
     );
   }
-  const best = kept[0];
+  const best = options.exact === false ? kept[0] : bestNearby(base, tables[levels.length - 1], ref, kept[0]);
   return {
     x: best.x + (options.offsetX ?? 0),
     y: best.y + (options.offsetY ?? 0),

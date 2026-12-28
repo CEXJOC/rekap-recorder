@@ -3,7 +3,7 @@
 // to become public (doc/tasks/open-recorder.md); the local review, the Riot
 // match download and the minimap analysis stay private and are passed in here
 // by scripts/companion/companion.ts. Without hooks the companion only records.
-import type { Stopper } from "../live/session";
+import type { EndReason, Stopper } from "../live/session";
 import type { LiveSample } from "../live/types";
 
 type Log = (message: string) => void;
@@ -71,4 +71,20 @@ export type PostGame = {
     /** Folders the web app asked to analyse since the last call. */
     takeRequests(): string[];
   };
+  /**
+   * A game sent while it is played (doc/tasks/analysis-during-game.md):
+   * `start` once its in-game masked track is recorded (`track`, described by
+   * `masked`); the game's `tick` at each sample; `end` as soon as its capture
+   * stopped, before its video is made, with why the recording ended. The hook
+   * decides what leaves.
+   */
+  live?: {
+    start(game: { dir: string; track: string; masked: Record<string, unknown>; log: Log }): LiveGame;
+  };
+};
+
+/** One game sent while it is played (PostGame.live). */
+export type LiveGame = {
+  tick(): void;
+  end(game: { first: LiveSample; gameMode?: string; reason: EndReason }): Promise<void>;
 };

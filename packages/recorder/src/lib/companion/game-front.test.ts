@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { GAME_FRONT_FILE, nothingConfirmed, notInFrontSpans, parseFrontLine, watchGameFront } from "./game-front";
 
 let dir = "";
@@ -41,6 +41,27 @@ it("appends each change to the session at once and stops with the game", () => {
   ]);
   watch!.stop();
   expect(killed).toBe(true);
+});
+
+it("tells each change at once, looking ten times a second, for the masked track recorded in game", () => {
+  dir = mkdtempSync(join(tmpdir(), "rekap-front-"));
+  const stdout = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout, kill: () => true });
+  const calls: string[][] = [];
+  const seen: boolean[] = [];
+  watchGameFront("C:/rekap", dir, {
+    platform: "win32",
+    everyMs: 100,
+    heartbeatMs: 1000,
+    onChange: (front) => seen.push(front),
+    spawn: ((command: string, args: string[]) => {
+      calls.push([command, ...args]);
+      return child;
+    }) as never,
+  });
+  expect(calls[0].slice(-4)).toEqual(["-EveryMs", "100", "-HeartbeatMs", "1000"]);
+  stdout.write("1793574018180 1\n1793574021180 0\n");
+  expect(seen).toEqual([true, false]);
 });
 
 it("gives the video's stretches without confirmed League foreground, blacking out stale watcher gaps", () => {
@@ -113,4 +134,14 @@ it("tells a recording with nothing confirmed in front from one black only during
 
 it("runs nothing outside Windows", () => {
   expect(watchGameFront("/rekap", "/tmp/x", { platform: "linux", spawn: (() => { throw new Error("spawned"); }) as never })).toBeNull();
+});
+
+it("goes on without the log when Windows refuses to start the watcher", async () => {
+  const log: string[] = [];
+  const refused = (() => {
+    throw new Error("spawn UNKNOWN");
+  }) as never;
+  const watcher = watchGameFront("/rekap", "/tmp/x", { platform: "win32", spawn: refused, log: (line) => log.push(line) });
+  await vi.waitFor(() => expect(log).toEqual(["Could not watch the game window: spawn UNKNOWN"]));
+  watcher!.stop();
 });

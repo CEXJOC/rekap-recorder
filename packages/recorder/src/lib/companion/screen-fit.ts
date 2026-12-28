@@ -60,7 +60,7 @@ export function sourceBox(box: AnchoredBox, scaledWidth: number): Box {
  * then the frame brought to 1920×1080 in `format`. With "relayout", only
  * `surfaces` are kept, at their 1920×1080 places.
  */
-export function fitGraph(fit: Fit, surfaces: readonly AnchoredBox[], format: "rgb24" | "yuv444p", pre: string[] = []) {
+export function fitGraph(fit: Fit, surfaces: readonly AnchoredBox[], format: "rgb24" | "yuv444p" | "yuv420p", pre: string[] = []) {
   const head = ["[0:v]" + [...pre, ...(fit.kind === "scale" ? [`scale=${REFERENCE.width}:${REFERENCE.height}:flags=area`] : []), ...(fit.kind === "relayout" ? [`scale=${fit.scaledWidth}:${REFERENCE.height}:flags=area`] : []), `format=${format}`].join(",")];
   if (fit.kind !== "relayout") return `${head[0]}[fit]`;
   const n = surfaces.length;

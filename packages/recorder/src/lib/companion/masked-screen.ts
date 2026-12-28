@@ -11,7 +11,7 @@
 // ultrawide screens get no masked track.
 // The minimap is located on the recording itself, since its size is a setting.
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import type { CaptureArea } from "./encoder";
 import { minimapArea } from "./minimap-area";
 import { decodePng, Raster } from "../map/perception/raster";
@@ -33,8 +33,25 @@ export type Region = CaptureArea & { name: "top" | "allies" | "minimap" | "recal
  */
 export const MINIMAP_MARGIN = 16;
 
+/**
+ * A kept surface on even edges, never smaller: a video in 4:2:0 has one colour
+ * for 2×2 pixels, so a black box on an odd edge would change its neighbours'.
+ */
+export function evenRegion<T extends Box>(region: T): T {
+  const x = region.x - (region.x % 2), y = region.y - (region.y % 2);
+  const right = region.x + region.width, bottom = region.y + region.height;
+  return { ...region, x, y, width: right + (right % 2) - x, height: bottom + (bottom % 2) - y };
+}
+
 /** The masked track's size: the measured screen. */
 export const MASKED_SIZE = REFERENCE;
+
+/**
+ * The largest track the analysis server takes, during the game or after it.
+ * Without loss a track takes 104 to 137 kB a second (8 own games): under
+ * 740 MB for the longest game the server analyses, 90 minutes.
+ */
+export const MAX_TRACK_BYTES = 800 * 1024 * 1024;
 
 /** The edge or centre each kept surface is pinned to (screen-fit.ts). */
 export const REGION_ANCHORS: Record<Region["name"], Anchor> = { top: "right", allies: "right", minimap: "right", recall: "center", hud: "center" };
@@ -144,6 +161,10 @@ export function maskedFrames(fps: number) {
  * holds the frames of the analysis every 0.5 s.
  */
 export const MASKED_VERSION = "masked-0.4";
+/** 0.4's frames without any loss: the recording's own colour format from end to end, black boxes on even edges. */
+export const MASKED_NO_LOSS_VERSION = "masked-0.5";
+/** x264's quality: 0 loses nothing. */
+export const trackQuality = (noLoss: boolean) => (noLoss ? "0" : "23");
 
 /**
  * ffmpeg arguments: two frames a second, taken by the same fps filter the
@@ -162,6 +183,8 @@ export function maskArgs(
   hwaccel: string | null = null,
   /** Stretches (video seconds) wholly black: League was not in front (game-front.ts). */
   hidden: readonly { from: number; to: number }[] = [],
+  /** Nothing lost (MASKED_NO_LOSS_VERSION); `regions` then lie on even edges. */
+  noLoss = false,
 ) {
   const boxes = blackBoxes(MASKED_SIZE, regions).map((b) => `drawbox=x=${b.x}:y=${b.y}:w=${b.width}:h=${b.height}:color=black:t=fill`);
   // A comma inside an expression is escaped in a filter string.
@@ -170,14 +193,16 @@ export function maskArgs(
   // Decoded on the GPU, the frames stay there until the fps filter has kept
   // its two a second: only those come down to the CPU (nv12, then as before).
   const pre = hwaccel ? [maskedFrames(fps), "hwdownload", "format=nv12"] : [maskedFrames(fps)];
-  const graph = `${fitGraph(screenFit(screen), surfaces, "yuv444p", pre)};[fit]${boxes.length ? boxes.join(",") : "null"}[out]`;
+  const fit = screenFit(screen);
+  // A screen rebuilt surface by surface keeps 4:4:4, where its odd offsets stay exact.
+  const graph = `${fitGraph(fit, surfaces, noLoss && fit.kind !== "relayout" ? "yuv420p" : "yuv444p", pre)};[fit]${boxes.length ? boxes.join(",") : "null"}[out]`;
   return [
     "-v", "error", "-y",
     // d3d11va decodes into d3d11 frames (ffmpeg's name for that format).
     ...(hwaccel ? ["-hwaccel", hwaccel, "-hwaccel_output_format", hwaccel === "d3d11va" ? "d3d11" : hwaccel] : []),
     "-i", input,
     "-filter_complex", graph, "-map", "[out]",
-    "-an", "-r", String(fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    "-an", "-r", String(fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", trackQuality(noLoss), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
     output,
   ];
 }
@@ -247,8 +272,12 @@ export async function writeMaskedScreen(options: {
   globalScale?: number | null;
   /** Stretches black on the track: League was not confirmed in front (notInFrontSpans); null refuses writing an unverified track. */
   hidden?: readonly { from: number; to: number }[] | null;
-}): Promise<{ regions: Region[]; decoder: string } | { skipped: string }> {
-  const { ffmpeg, input, output, screen, signal, fps = MASKED_FPS, globalScale = null, hidden = null } = options;
+  /** Nothing lost, up to `maxBytes`: a longer game's track is written again, compressed. */
+  noLoss?: boolean;
+  /** Default MAX_TRACK_BYTES. */
+  maxBytes?: number;
+}): Promise<{ regions: Region[]; decoder: string; tooLarge?: boolean } | { skipped: string }> {
+  const { ffmpeg, input, output, screen, signal, fps = MASKED_FPS, globalScale = null, hidden = null, noLoss = false, maxBytes = MAX_TRACK_BYTES } = options;
   if (hidden === null) return { skipped: "No foreground window log: masked track withheld to avoid capturing other windows." };
   if (nothingConfirmed(hidden, screen.durationSeconds)) return { skipped: NEVER_IN_FRONT };
   const fit = screenFit(screen);
@@ -257,24 +286,29 @@ export async function writeMaskedScreen(options: {
   if (!found) return { skipped: "The minimap was not found at the same place on three frames." };
   // Found 1080 px high; on a narrower screen it moves right with its edge.
   const minimap = fit.kind === "relayout" ? { ...found, x: found.x + REFERENCE.width - fit.scaledWidth } : found;
-  const regions = keptRegions(MASKED_SIZE, minimap, globalScale)!;
+  const kept = keptRegions(MASKED_SIZE, minimap, globalScale)!;
+  const regions = noLoss ? kept.map(evenRegion) : kept;
   // The GPU decodes first, as the analysis does (map/pipeline/video.ts): the
   // CPU then only handles the frames kept. Where the GPU cannot, the software
   // decodes; both give the same frames.
   let decoder = "software";
   for (const hwaccel of maskedDecoders()) {
     try {
-      await run(ffmpeg, maskArgs(input, output, screen, regions, fps, hwaccel, hidden), false, signal);
+      await run(ffmpeg, maskArgs(input, output, screen, regions, fps, hwaccel, hidden, noLoss), false, signal);
       decoder = hwaccel ?? "software";
       break;
     } catch (error) {
       if (!hwaccel || signal?.aborted) throw error;
     }
   }
+  if (noLoss && statSync(output).size > maxBytes) {
+    const written = await writeMaskedScreen({ ...options, noLoss: false });
+    return "skipped" in written ? written : { ...written, tooLarge: true };
+  }
   // What the track holds, for whoever reads it without the recording.
   writeFileSync(
     output.replace(/\.mp4$/, ".json"),
-    `${JSON.stringify({ version: MASKED_VERSION, fps, ...MASKED_SIZE, source: { width: screen.width, height: screen.height }, globalScale, minimap, regions, foregroundVerified: true, foregroundRule: FOREGROUND_RULE, hidden }, null, 2)}\n`,
+    `${JSON.stringify({ version: noLoss ? MASKED_NO_LOSS_VERSION : MASKED_VERSION, fps, ...MASKED_SIZE, source: { width: screen.width, height: screen.height }, globalScale, minimap, regions, foregroundVerified: true, foregroundRule: FOREGROUND_RULE, hidden }, null, 2)}\n`,
   );
   return { regions, decoder };
 }

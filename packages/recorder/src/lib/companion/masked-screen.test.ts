@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import ffmpegPath from "ffmpeg-static";
 import { describe, expect, it } from "vitest";
 import { GAME_FRONT_FILE, NEVER_IN_FRONT, notInFrontSpans } from "./game-front";
-import { blackBoxes, HUD_SCALE_CENTRE, hudScale, keptRegions, maskArgs, maskedDecoders, writeMaskedScreen } from "./masked-screen";
+import { blackBoxes, evenRegion, HUD_SCALE_CENTRE, hudScale, keptRegions, maskArgs, MASKED_NO_LOSS_VERSION, MASKED_VERSION, maskedDecoders, writeMaskedScreen } from "./masked-screen";
 
 const minimap = { x: 1602, y: 759, width: 304, height: 304 };
 
@@ -54,6 +55,48 @@ describe("masked screen", () => {
     expect(args).toContain("-an");
     expect(args.at(-1)).toBe("out.mp4");
   });
+
+  it("without loss, keeps the recording's own pixels in the kept surfaces and black everywhere else", () => {
+    const ffmpeg = ffmpegPath as unknown as string;
+    const dir = mkdtempSync(path.join(tmpdir(), "rekap-masked-no-loss-"));
+    try {
+      const screen = path.join(dir, "screen.mp4");
+      execFileSync(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", screen]);
+      // Odd edges, as a minimap at 1601,759 gives.
+      const odd = keptRegions({ width: 1920, height: 1080 }, { x: 1601, y: 759, width: 305, height: 305 })!;
+      const regions = odd.map(evenRegion);
+      for (const [i, r] of regions.entries()) {
+        expect([r.x % 2, r.y % 2, r.width % 2, r.height % 2]).toEqual([0, 0, 0, 0]);
+        expect(r.x <= odd[i].x && r.y <= odd[i].y && r.x + r.width >= odd[i].x + odd[i].width && r.y + r.height >= odd[i].y + odd[i].height).toBe(true);
+      }
+      const masked = path.join(dir, "masked.mp4");
+      execFileSync(ffmpeg, maskArgs(screen, masked, { width: 1920, height: 1080 }, regions, 2, null, [], true));
+      const planes = (video: string, filter: string[]) => execFileSync(ffmpeg, ["-v", "error", "-i", video, "-vf", [...filter, "format=yuv420p"].join(","), "-f", "rawvideo", "pipe:1"], { maxBuffer: 1 << 30 });
+      const black = blackBoxes({ width: 1920, height: 1080 }, regions).map((b) => `drawbox=x=${b.x}:y=${b.y}:w=${b.width}:h=${b.height}:color=black:t=fill`);
+      expect(planes(masked, []).equals(planes(screen, ["fps=2", ...black]))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("writes a track without loss that would be too large to send again, compressed, and says so", async () => {
+    const ffmpeg = ffmpegPath as unknown as string;
+    const dir = mkdtempSync(path.join(tmpdir(), "rekap-masked-too-large-"));
+    try {
+      const screen = path.join(dir, "screen.mp4");
+      const reference = fileURLToPath(new URL("../map/assets/minimap-reference.png", import.meta.url));
+      execFileSync(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30", "-i", reference, "-filter_complex", `[1:v]scale=304:304[m];[0:v][m]overlay=${minimap.x}:${minimap.y}`, "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", screen]);
+      const masked = path.join(dir, "masked.mp4");
+      const write = (maxBytes?: number) => writeMaskedScreen({ ffmpeg, input: screen, output: masked, screen: { width: 1920, height: 1080, durationSeconds: 4 }, hidden: [], globalScale: 0, noLoss: true, maxBytes });
+      const version = () => JSON.parse(readFileSync(masked.replace(/\.mp4$/, ".json"), "utf8")).version;
+      expect("tooLarge" in (await write())).toBe(false);
+      expect(version()).toBe(MASKED_NO_LOSS_VERSION);
+      expect(await write(1)).toMatchObject({ tooLarge: true });
+      expect(version()).toBe(MASKED_VERSION);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("keeps the HUD at the game's interface scale, never less than the rectangle of 2026-10-12", () => {
     const hud = (scale: number | null | undefined) => keptRegions({ width: 1920, height: 1080 }, minimap, scale)!.find((r) => r.name === "hud")!;

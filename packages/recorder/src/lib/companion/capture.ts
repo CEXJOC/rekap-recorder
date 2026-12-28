@@ -9,6 +9,9 @@ import {
   clockCommandReplies,
   analysisTrackClockFrom,
   analysisTrackOffset,
+  trackFrontCommand,
+  FRONT_SHOW_AFTER_MS,
+  FRONT_SILENCE_MS,
   type AnalysisTrackClock,
   type AnalysisTrackProfile,
 } from "./analysis-track";
@@ -17,6 +20,7 @@ import {
   existsSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -46,7 +50,7 @@ import {
   progressPosition,
   ProgressParser,
 } from "./ffmpeg-output";
-import { killTree, lowerPriority, run } from "./process";
+import { killTree, lowerPriority, refusedProcess, run } from "./process";
 import { concatScript, layoutSegments, VideoGap } from "./segments";
 import { readJson, writeJsonAtomic } from "./status";
 
@@ -159,7 +163,18 @@ export type CaptureRecording = {
   area?: CaptureArea;
   analysisProfile?: AnalysisTrackProfile;
   segments: CaptureSegment[];
+  /** Its video could not be made yet (finalizeVideo): why the last time, and how many tries failed. */
+  waiting?: { why: VideoWait["why"]; tries: number };
 };
+
+/**
+ * Why a game's video waits for the recorder's next start: no room for a copy
+ * of its capture files (`bytes`) on the disk, or ffmpeg failed.
+ */
+export type VideoWait = { why: "disk" | "failed"; bytes: number };
+
+/** Starts that may fail to make a video before what can be made is taken; a full disk is not counted. */
+export const MAX_VIDEO_TRIES = 5;
 
 export const RECORDING_FILE = "screen.recording.json";
 export const VIDEO_FILE = "screen.mp4";
@@ -241,6 +256,11 @@ export class ScreenRecorder {
   private failures = 0;
   private analysisEnabled = true;
   private analysisResets = 0;
+  /** Whether League's window is in front, as last told (setFront); null before. */
+  private front: boolean | null = null;
+  private frontTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Runs out when the watcher says nothing: the track goes black. */
+  private silenceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly ffmpeg: string,
@@ -358,6 +378,15 @@ export class ScreenRecorder {
     }
   }
 
+  /** A refused start is a capture that stopped: asked again after a while. */
+  private startFfmpeg(args: string[]): ChildProcess {
+    try {
+      return spawn(this.ffmpeg, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (error) {
+      return refusedProcess(error);
+    }
+  }
+
   private spawnSegment(index: number) {
     const previous = this.recording.segments.at(-1);
     const spawnedAtMs = Date.now();
@@ -379,18 +408,18 @@ export class ScreenRecorder {
     };
     this.recording.segments.push(segment);
     this.persist();
-    const child = spawn(
-      this.ffmpeg,
+    const child = this.startFfmpeg(
       buildCaptureArgs(
         { ...this.settings, ...(analysisClock ? { analysisClock } : {}) },
         join(this.dir, segment.file),
       ),
-      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
     );
     this.child = child;
     lowerPriority(child.pid);
     // ffmpeg may already be gone when `q` is written (e.g. it got Ctrl+C too).
     child.stdin?.on("error", () => {});
+    // A new ffmpeg starts its masked track black: told again what is known.
+    if (this.front) this.showTrackLater();
     const clock = new FrameClock();
     // Clock commands sent and not yet answered, in order (analysis-track.ts).
     const sent: { startMs: number; offsetSeconds: number; fromSeconds: number }[] = [];
@@ -535,11 +564,53 @@ export class ScreenRecorder {
     this.restartTimer = null;
   }
 
+  /**
+   * What the watcher last saw, told at each of its lines: the masked track
+   * recorded in game shows the game or goes black (analysis-track.ts).
+   */
+  setFront(front: boolean) {
+    const cameBack = front && this.front !== true;
+    this.front = front;
+    if (this.silenceTimer) clearTimeout(this.silenceTimer);
+    this.silenceTimer = front ? setTimeout(() => this.setFront(false), FRONT_SILENCE_MS) : null;
+    if (!front) this.hideTrack();
+    else if (cameBack) this.showTrackLater();
+  }
+
+  private hideTrack() {
+    if (this.frontTimer) clearTimeout(this.frontTimer);
+    this.frontTimer = null;
+    this.writeFront();
+  }
+
+  /** Shown only once the frames read before League came back have passed the black box. */
+  private showTrackLater() {
+    if (this.frontTimer) clearTimeout(this.frontTimer);
+    this.frontTimer = setTimeout(() => {
+      this.frontTimer = null;
+      this.writeFront();
+    }, FRONT_SHOW_AFTER_MS);
+  }
+
+  private stopFrontTimers() {
+    for (const timer of [this.frontTimer, this.silenceTimer]) if (timer) clearTimeout(timer);
+    this.frontTimer = null;
+    this.silenceTimer = null;
+  }
+
+  private writeFront() {
+    // A restarted capture's track stays black: it is dropped after the game
+    // (live-masked.ts), and its stdin answers are the track clock's to count.
+    if (this.front === null || this.settings.analysisProfile?.track !== "masked" || !this.analysisEnabled || this.recording.segments.length !== 1) return;
+    this.child?.stdin?.write(trackFrontCommand(this.front));
+  }
+
   /** Graceful stop: `q` on stdin, then a hard kill after a timeout. */
   async stop(): Promise<CaptureRecording> {
     this.stopping = true;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = null;
+    this.stopFrontTimers();
     const child = this.child;
     if (child) {
       child.stdin?.write("q");
@@ -558,6 +629,7 @@ export class ScreenRecorder {
   kill() {
     this.stopping = true;
     if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.stopFrontTimers();
     if (this.child) killTree(this.child);
   }
 }
@@ -602,7 +674,7 @@ export type ScreenInfo = {
   dropFrames: number;
   /** Video time without picture (capture restarted); the offset still holds. */
   gaps: VideoGap[];
-  /** Only when restarted segments could not be joined (resolution changed). */
+  /** Only when restarted segments could not be joined (resolution changed), or stay beside a longer screen.mp4. */
   extraFiles?: ExtraVideo[];
   error?: string;
 };
@@ -617,12 +689,12 @@ type Part = {
   height: number | null;
 };
 
-/** Readable length and size of a segment; null if it holds no video. */
+/** Readable length and size of a segment; null if it holds no video, "unread" if ffmpeg could not tell. */
 async function inspectSegment(
   ffmpeg: string,
   dir: string,
   segment: CaptureSegment,
-): Promise<Part | null> {
+): Promise<Part | "unread" | null> {
   const mkv = join(dir, segment.file);
   if (!existsSync(mkv)) return null;
   const copy = await run(ffmpeg, buildCopyProbeArgs(mkv), {
@@ -631,9 +703,12 @@ async function inspectSegment(
   const seconds = lastProgressSeconds(copy.stdout);
   if (!seconds || seconds <= 0) {
     // A process that never produced a frame leaves only a header.
-    if (statSync(mkv).size < 64 * 1024) rmSync(mkv, { force: true });
+    if (statSync(mkv).size >= 64 * 1024) return "unread";
+    rmSync(mkv, { force: true });
     return null;
   }
+  // ffmpeg was ended (a PC asleep past the time limit): the length is not the file's.
+  if (copy.timedOut || copy.code === null) return "unread";
   const size = parseVideoSize(copy.stderr);
   return {
     segment,
@@ -694,21 +769,39 @@ export async function checkDecodes(ffmpeg: string, file: string, signal?: AbortS
 type Produced =
   { ok: true; check: Checked } | { ok: false; error: string; check?: Checked };
 
+const NO_ROOM = "no room left on the disk for the video";
+
+const sizeOf = (parts: readonly Part[]) =>
+  parts.reduce((sum, part) => sum + statSync(part.mkv).size, 0);
+
+/** Whether the disk has room for `bytes` more; true when it does not say. */
+function hasRoom(dir: string, bytes: number) {
+  try {
+    const disk = statfsSync(dir);
+    return !disk.blocks || disk.bavail * disk.bsize >= bytes;
+  } catch {
+    return true;
+  }
+}
+
 /**
- * Stream-copies `input` into `<dir>/<name>` (MP4, faststart) via a .part
- * file, and only keeps it if it decodes to the end and is as long as the
- * source (`expectedSeconds`).
+ * Stream-copies `input` (`bytes` long) into `<dir>/<name>` (MP4, faststart)
+ * via a .part file, and only keeps it if it decodes to the end and is as long
+ * as the source (`expectedSeconds`). Without room for the copy nothing is
+ * written: the next game may be recording on the same disk.
  */
 async function produceMp4(
   ffmpeg: string,
   dir: string,
   input: string[],
+  bytes: number,
   expectedSeconds: number,
   name: string,
 ): Promise<Produced> {
   const target = join(dir, name);
   const partial = `${target}.part`;
   rmSync(partial, { force: true });
+  if (!hasRoom(dir, bytes)) return { ok: false, error: NO_ROOM };
   const remux = await run(ffmpeg, buildRemuxArgs(input, partial), {
     timeoutMs: 30 * 60_000,
   });
@@ -773,7 +866,10 @@ export function placeAnalysisSegments(
  * Turns the recorded segment(s) into one screen.mp4, aligns it with the game
  * clock, writes screen.json and removes screen.recording.json. Each .mkv is
  * deleted only after the MP4 that contains it passed its decode check.
- * Returns null if nothing was captured.
+ * A video that cannot be made now keeps its capture files and
+ * screen.recording.json, told to `onWaiting`: the next start tries again, at
+ * most MAX_VIDEO_TRIES times. A capture file that cannot be read at two starts
+ * stays beside the video made of the others. Returns null without a video to use.
  */
 export async function finalizeVideo(options: {
   ffmpeg: string;
@@ -781,12 +877,41 @@ export async function finalizeVideo(options: {
   recording: CaptureRecording;
   samples: readonly ClockSample[];
   log: Log;
+  onWaiting?: (wait: VideoWait) => void;
 }): Promise<ScreenInfo | null> {
   const { ffmpeg, dir, recording, samples, log } = options;
-  const done = (screen: ScreenInfo | null) => {
-    if (screen) writeJsonAtomic(join(dir, "screen.json"), screen);
+  const save = (screen: ScreenInfo) => {
+    writeJsonAtomic(join(dir, "screen.json"), screen);
+    return screen;
+  };
+  // Capture files go once screen.json tells of the video that holds them (`made`).
+  const done = (screen: ScreenInfo | null, made: readonly Part[] = []) => {
+    if (screen) save(screen);
+    for (const part of made) removeCapture(part);
     rmSync(join(dir, RECORDING_FILE), { force: true });
     return screen;
+  };
+  // Windows may refuse to delete a file another program reads: the video is made all the same.
+  const removeCapture = (part: Part) => {
+    try {
+      rmSync(part.mkv, { force: true });
+    } catch (error) {
+      log(`Could not delete ${part.segment.file}, already in the video: ${error instanceof Error ? error.message : error}`);
+    }
+  };
+  /** Leaves the video to the next start and says so; false once it was tried too often. */
+  const waits = (error: string, bytes: number) => {
+    const why = error === NO_ROOM || /No space left/i.test(error) ? "disk" : "failed";
+    const tries = (recording.waiting?.tries ?? 0) + (why === "failed" ? 1 : 0);
+    if (tries >= MAX_VIDEO_TRIES) return false;
+    try {
+      writeJsonAtomic(join(dir, RECORDING_FILE), { ...recording, waiting: { why, tries } });
+    } catch {
+      // A full disk: the note as it was brings the game back too.
+    }
+    log(`No ${VIDEO_FILE} yet (${error}): the capture stays, the next start tries again.`);
+    options.onWaiting?.({ why, bytes });
+    return true;
   };
   const clockFields = (startedAtMs: number, duration: number | null) => {
     const clock = computeClockOffset(samples, startedAtMs, duration);
@@ -794,6 +919,18 @@ export async function finalizeVideo(options: {
       clockOffsetSeconds: clock.offset,
       clockOffsetSpread: clock.spread,
       clockOffsetSamples: clock.count,
+    };
+  };
+  const extraVideo = (part: Part, file: string, duration: number): ExtraVideo => {
+    const clock = clockFields(part.startedAtMs, duration);
+    return {
+      file,
+      startedAtMs: part.startedAtMs,
+      durationSeconds: duration,
+      clockOffsetSeconds: clock.clockOffsetSeconds,
+      clockOffsetSpread: clock.clockOffsetSpread,
+      width: part.width,
+      height: part.height,
     };
   };
   const base = {
@@ -809,16 +946,28 @@ export async function finalizeVideo(options: {
       : ("ffmpeg-progress" as const);
 
   const parts: Part[] = [];
+  const unread: string[] = [];
   for (const segment of recording.segments) {
     const part = await inspectSegment(ffmpeg, dir, segment);
-    if (part) parts.push(part);
+    if (part === "unread") unread.push(segment.file);
+    else if (part) parts.push(part);
   }
-  if (!parts.length) {
-    // Interrupted after screen.mp4 was complete but before screen.json.
-    const first = recording.segments.find((s) => s.startedAtMs !== null);
-    if (!first || !existsSync(join(dir, VIDEO_FILE))) return done(null);
-    const check = await checkDecodes(ffmpeg, join(dir, VIDEO_FILE));
-    return done({
+  if (unread.length) {
+    const error = `${unread.join(", ")} could not be read`;
+    // Read again at one more start; then the video is made of the other capture files, when there are any.
+    const readAgain = !parts.length || !recording.waiting?.tries;
+    if (readAgain && waits(error, 0)) return null;
+    log(`${error}: kept as it is, not in the video.`);
+  }
+  // A screen.mp4 made before this start: as screen.json tells it, else from
+  // the first capture file it holds, deleted since.
+  const alreadyMade = (check: Checked): ScreenInfo | null => {
+    const written = readJson(join(dir, "screen.json")) as ScreenInfo | undefined;
+    if (written?.file === VIDEO_FILE) return written;
+    const started = recording.segments.filter((s) => s.startedAtMs !== null);
+    const first = started.find((s) => !existsSync(join(dir, s.file))) ?? started[0];
+    if (!first) return null;
+    return {
       file: VIDEO_FILE,
       ...base,
       width: check.width,
@@ -829,8 +978,14 @@ export async function finalizeVideo(options: {
       ...clockFields(first.startedAtMs!, check.duration),
       remuxed: true,
       gaps: [],
-    });
-  }
+    };
+  };
+  const existing = existsSync(join(dir, VIDEO_FILE))
+    ? await checkDecodes(ffmpeg, join(dir, VIDEO_FILE))
+    : null;
+  if (existing?.duration === null && waits(`${VIDEO_FILE} could not be read`, 0)) return null;
+  // Interrupted after screen.mp4 was complete but before screen.json.
+  if (!parts.length) return done(existing && alreadyMade(existing));
 
   const first = parts[0];
   const sameSize = parts.every(
@@ -844,12 +999,22 @@ export async function finalizeVideo(options: {
     })),
     1 / recording.fps,
   );
+  if (existing) {
+    // Interrupted while the capture files were deleted: what is left of them is shorter than the video, and never
+    // takes its place.
+    const kept = (existing.duration ?? 0) > layout.totalSeconds + 1 ? alreadyMade(existing) : null;
+    if (kept) {
+      log(`Kept ${VIDEO_FILE} (${existing.duration!.toFixed(1)} s), longer than what is left of its capture (${layout.totalSeconds.toFixed(1)} s): ${parts.map((p) => p.segment.file).join(", ")} stays beside it.`);
+      return done({ ...kept, extraFiles: parts.map((p) => extraVideo(p, p.segment.file, p.seconds)) });
+    }
+  }
   let joined: Produced;
   if (parts.length === 1)
     joined = await produceMp4(
       ffmpeg,
       dir,
       ["-i", first.mkv],
+      sizeOf(parts),
       first.seconds,
       VIDEO_FILE,
     );
@@ -872,6 +1037,7 @@ export async function finalizeVideo(options: {
       ffmpeg,
       dir,
       ["-f", "concat", "-safe", "0", "-i", list],
+      sizeOf(parts),
       layout.totalSeconds,
       VIDEO_FILE,
     );
@@ -883,7 +1049,6 @@ export async function finalizeVideo(options: {
       dir,
       parts.map((p, i) => ({ file: p.segment.file, start: layout.starts[i] })),
     );
-    for (const part of parts) rmSync(part.mkv, { force: true });
     const duration = joined.check.duration;
     log(
       `Saved ${VIDEO_FILE} (${duration!.toFixed(1)} s, lossless remux${parts.length > 1 ? ` of ${parts.length} capture segments` : ""}).`,
@@ -899,13 +1064,14 @@ export async function finalizeVideo(options: {
       ...clockFields(first.startedAtMs, duration),
       remuxed: true,
       gaps: layout.gaps,
-    });
+    }, parts);
   }
 
+  const waiting = sameSize && waits(joined.error, sizeOf(parts));
   if (parts.length === 1) {
     // The .mkv is kept and stays the session's video.
     log(`Kept ${first.segment.file}: ${joined.error}`);
-    return done({
+    return (waiting ? save : done)({
       file: first.segment.file,
       ...base,
       width: first.width,
@@ -920,11 +1086,15 @@ export async function finalizeVideo(options: {
     });
   }
 
+  if (waiting) return null;
+
   // Segments that cannot be joined: the longest becomes screen.mp4, the
   // others are kept next to it, each with its own clock offset.
   log(`Could not join the capture segments (${joined.error}).`);
   type Kept = Part & { file: string; duration: number; remuxed: boolean };
   const kept: Kept[] = [];
+  // Deleted once screen.json tells of all the videos, the longest part last: ended before, the next start begins again.
+  const made: Part[] = [];
   let primary: Kept | null = null;
   for (const part of [...parts].sort((a, b) => b.seconds - a.seconds)) {
     const name = primary ? `screen-${part.segment.index}.mp4` : VIDEO_FILE;
@@ -932,10 +1102,13 @@ export async function finalizeVideo(options: {
       ffmpeg,
       dir,
       ["-i", part.mkv],
+      sizeOf([part]),
       part.seconds,
       name,
     );
-    if (result.ok) rmSync(part.mkv, { force: true });
+    // Never a shorter part in the place of the longest one.
+    if (!result.ok && !kept.length && waits(result.error, sizeOf([part]))) return null;
+    if (result.ok) made.unshift(part);
     else log(`Kept ${part.segment.file}: ${result.error}`);
     const entry: Kept = {
       ...part,
@@ -964,20 +1137,9 @@ export async function finalizeVideo(options: {
     extraFiles: kept
       .filter((k) => k !== main)
       .sort((a, b) => a.startedAtMs - b.startedAtMs)
-      .map((k) => {
-        const clock = clockFields(k.startedAtMs, k.duration);
-        return {
-          file: k.file,
-          startedAtMs: k.startedAtMs,
-          durationSeconds: k.duration,
-          clockOffsetSeconds: clock.clockOffsetSeconds,
-          clockOffsetSpread: clock.clockOffsetSpread,
-          width: k.width,
-          height: k.height,
-        };
-      }),
+      .map((k) => extraVideo(k, k.file, k.duration)),
     error: `Capture restarted and the parts could not be joined (${joined.error}); ${main.file} is the longest part.`,
-  });
+  }, made);
 }
 
 /** Recording metadata left behind by a companion that crashed or was killed. */

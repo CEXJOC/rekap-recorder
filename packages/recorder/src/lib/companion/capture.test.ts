@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { captureNoticeText, gameClockStarted, probeEncoder } from "./capture";
-import type { RunResult } from "./process";
+import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { captureNoticeText, gameClockStarted, probeEncoder, ScreenRecorder, type CaptureNotice } from "./capture";
+import { run, type RunResult } from "./process";
 
 const result = (over: Partial<RunResult> = {}): RunResult => ({
   code: 0,
@@ -78,4 +81,22 @@ describe("capture notices", () => {
     );
     expect(captureNoticeText({ kind: "resumed", error, gapSeconds: 6.7 })).toContain("coupée 6,7 s");
   });
+});
+
+// Node throws at once for a program whose name holds a NUL, as it does for one Windows blocks ("spawn UNKNOWN").
+describe("a program the system refuses to start", () => {
+  const REFUSED = "ff\0mpeg";
+  it("is a failed run, not an error nobody catches", async () => {
+    expect(await run(REFUSED, [])).toMatchObject({ code: null, timedOut: false, stderr: expect.stringContaining("null bytes") });
+    expect((await probeEncoder(REFUSED, { fps: 30, monitor: 0 })).encoder).toBeNull();
+  });
+  it("is asked again by the screen capture, at its start and after each stop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rekap-refused-"));
+    const notices: CaptureNotice[] = [];
+    const recorder = new ScreenRecorder(REFUSED, { encoder: "h264_nvenc", fps: 30, monitor: 0 }, dir, () => {}, (notice) => notices.push(notice));
+    recorder.start();
+    await vi.waitFor(() => expect(notices).toMatchObject([{ kind: "stopped", waitSeconds: 2 }, { kind: "stopped", waitSeconds: 5 }]), { timeout: 8000 });
+    expect((await recorder.stop()).segments.map((segment) => segment.file)).toEqual(["screen.mkv", "screen-2.mkv"]);
+    rmSync(dir, { recursive: true, force: true });
+  }, 12_000);
 });

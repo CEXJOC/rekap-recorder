@@ -32,6 +32,7 @@ export const RECORDER_FILES = [
   "companion/video-limit.ts",
   "live/account-identity.ts",
   "live/compact.ts",
+  "live/game-over.ts",
   "live/session.ts",
   "live/types.ts",
   "map/perception/locate.ts",

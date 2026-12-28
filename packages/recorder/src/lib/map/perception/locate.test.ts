@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { locateMinimapOnScreen, minimapReference, SURE_MINIMAP_SCORE } from "./locate";
+import { locateMinimap, locateMinimapOnScreen, minimapReference, SURE_MINIMAP_SCORE } from "./locate";
 import { blank, Raster, resample, toRaster } from "./raster";
 
 // Noisy 960×540 screens (a different noise each frame, like a moving game),
@@ -34,6 +35,23 @@ describe("minimap on screen", () => {
       expect(found?.side).toBe("RIGHT");
       near(found!, 952 - size, 532 - size, size);
     }
+  });
+
+  it("finds the exact square, whatever its size", () => {
+    for (const size of [172, 173, 174, 175, 176, 177]) {
+      const { found } = locateMinimapOnScreen(screens(951 - size, 531 - size, size), { minScore: 0.4 });
+      expect(found).toMatchObject({ x: 951 - size, y: 531 - size, size });
+    }
+  });
+
+  it("keeps the square of the search's own steps for replay recordings", () => {
+    // Beside them, the square found before the search had its last step.
+    for (const [size, before] of [[172, 172], [173, 172], [175, 174], [177, 176]]) {
+      const [frame] = screens(951 - size, 531 - size, size, 1);
+      const found = locateMinimap(frame, { minSize: 65, maxSize: 324, exact: false });
+      expect(found).toMatchObject({ x: 951 - size, y: 531 - size, size: before });
+    }
+    expect(readFileSync(new URL("../../../../scripts/replay/replay-capture.ts", import.meta.url), "utf8")).toMatch(/locateMinimap\([^;]*exact: false/);
   });
 
   it("finds a minimap flipped to the bottom-left, with or without the setting", () => {

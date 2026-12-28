@@ -1,6 +1,6 @@
 // Child-process helpers: below-normal priority (the game keeps the CPU) and
 // whole-tree termination (on Linux, of a child started with `detached`).
-import { ChildProcess, spawn, spawnSync } from "node:child_process";
+import { ChildProcess, spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { constants, setPriority } from "node:os";
 
 export function lowerPriority(pid?: number, background = false) {
@@ -14,6 +14,28 @@ export function lowerPriority(pid?: number, background = false) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * A program the system refused to start: Node throws some of these errors at
+ * once (a blocked program's "spawn UNKNOWN") and tells the others by the
+ * child's "error" event. This child tells a thrown one by the event too.
+ */
+export function refusedProcess(error: unknown): ChildProcess {
+  const child = new ChildProcess();
+  // Nothing runs, and Node's own kill() would signal an unset process number: 0 is this program's whole group.
+  child.kill = () => false;
+  setImmediate(() => child.emit("error", error));
+  return child;
+}
+
+/** `spawn`, its refusals all told by the child's "error" event. */
+export function startProcess(command: string, args: string[], options: SpawnOptions, start: typeof spawn = spawn): ChildProcess {
+  try {
+    return start(command, args, options);
+  } catch (error) {
+    return refusedProcess(error);
   }
 }
 
@@ -79,7 +101,7 @@ export function run(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const child = spawn(command, args, {
+    const child = startProcess(command, args, {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       signal: options.signal,

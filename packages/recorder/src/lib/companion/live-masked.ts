@@ -9,20 +9,24 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { AnalysisTrackProfile } from "./analysis-track";
+import { FRONT_DELAY_SECONDS, type AnalysisTrackProfile } from "./analysis-track";
 import type { CaptureArea } from "./encoder";
 import { parseDuration } from "./ffmpeg-output";
+import { FOREGROUND_RULE } from "./game-front";
 import type { HudSnapshot } from "./hud-settings";
-import { keptRegions, MASKED_FPS, MASKED_SIZE, recordedMinimap } from "./masked-screen";
+import { evenRegion, keptRegions, MASKED_FPS, MASKED_SIZE, recordedMinimap } from "./masked-screen";
 import { REFERENCE, screenFit } from "./screen-fit";
 
-export const LIVE_MASKED_VERSION = "masked-live-0.1";
+/** 0.2: black as soon as League is not confirmed in front, a silent watcher included (analysis-track.ts). */
+export const LIVE_MASKED_VERSION = "masked-live-0.2";
+/** 0.2's pictures without any loss (analysis-track.ts noLoss). */
+export const LIVE_NO_LOSS_VERSION = "masked-live-0.3";
 export const LIVE_MASKED_FILE = "masked.live.mp4";
 
 /**
  * What fixes the minimap's place: the game's resolution and its minimap
  * settings (hud.json). Not the window mode: full screen and borderless put it
- * at the same place; a window elsewhere fails the check after the game.
+ * at the same place.
  */
 export function minimapKey(hud: Pick<HudSnapshot, "hud" | "general"> | null): string | null {
   if (!hud?.general.Width || !hud.general.Height || !hud.hud.MinimapScale) return null;
@@ -38,6 +42,9 @@ const readJson = (file: string): Json | null => {
   }
 };
 
+/** Full screen (WindowMode 0) or borderless (2): the game covers the screen. Windowed (1) or unknown: not known to. */
+const fillsScreen = (hud: Pick<HudSnapshot, "general"> | null) => ["0", "2"].includes(String(hud?.general.WindowMode));
+
 /**
  * The live track's profile: the minimap (1920×1080 pixels) and the screen of
  * the latest game in `liveDir` with the same minimap key, from its masked.json
@@ -45,7 +52,9 @@ const readJson = (file: string): Json | null => {
  */
 export function knownProfile(liveDir: string, hud: Pick<HudSnapshot, "hud" | "general"> | null, except?: string): (AnalysisTrackProfile & { from: string }) | null {
   const key = minimapKey(hud);
-  if (!key || !existsSync(liveDir)) return null;
+  // A window can sit anywhere on the screen: its track could keep other pixels
+  // than the game's surfaces, and it may be sent during the game. Made after.
+  if (!key || !fillsScreen(hud) || !existsSync(liveDir)) return null;
   const sessions = readdirSync(liveDir).filter((name) => name !== except && /^\d{4}-\d\d-\d\dT/.test(name)).sort().reverse();
   for (const session of sessions) {
     const dir = path.join(liveDir, session);
@@ -53,7 +62,8 @@ export function knownProfile(liveDir: string, hud: Pick<HudSnapshot, "hud" | "ge
     const screen = readJson(path.join(dir, "screen.json"));
     const settings = readJson(path.join(dir, "hud.json")) as { start?: HudSnapshot | null; end?: HudSnapshot | null } | null;
     if (!masked || !screen || !settings || !String(masked.version).startsWith("masked-")) continue;
-    if (minimapKey(settings.start ?? settings.end ?? null) !== key) continue;
+    const theirs = settings.start ?? settings.end ?? null;
+    if (minimapKey(theirs) !== key || !fillsScreen(theirs)) continue;
     const minimap = masked.minimap as CaptureArea | undefined;
     const source = { width: Number(screen.width), height: Number(screen.height) };
     // A 5:4 to 16:10 screen (relayout) has no live track yet: its masked track is made after the game.
@@ -63,9 +73,15 @@ export function knownProfile(liveDir: string, hud: Pick<HudSnapshot, "hud" | "ge
   return null;
 }
 
+/** The live track's masked.json: what it keeps, where, at which rate. */
+export function liveMaskedJson(profile: AnalysisTrackProfile & { from?: string }, globalScale: number | null) {
+  return { version: profile.noLoss ? LIVE_NO_LOSS_VERSION : LIVE_MASKED_VERSION, fps: MASKED_FPS, ...REFERENCE, source: profile.source, globalScale, minimap: profile.minimap, regions: liveRegions(profile, globalScale), foregroundRule: FOREGROUND_RULE, profileFrom: profile.from ?? null };
+}
+
 /** The surfaces the live track keeps: masked.mp4's own, at the game's interface scale. */
 export function liveRegions(profile: AnalysisTrackProfile, globalScale: number | null) {
-  return keptRegions(MASKED_SIZE, profile.minimap, globalScale)!;
+  const kept = keptRegions(MASKED_SIZE, profile.minimap, globalScale)!;
+  return profile.noLoss ? kept.map(evenRegion) : kept;
 }
 
 const run = (ffmpeg: string, args: string[]) =>
@@ -87,8 +103,8 @@ const videoSeconds = (ffmpeg: string, file: string) =>
     child.on("close", () => resolve(parseDuration(banner)));
   });
 
-/** Seconds the live track may end before the recording: its last frame (0.5 s) and the timestamps, as the kept track's. */
-const SHORT_BY = 2;
+/** Seconds the live track may end before the recording: its last frame (0.5 s), the timestamps, as the kept track's, and the delay before its black box (analysis-track.ts). */
+const SHORT_BY = 2 + FRONT_DELAY_SECONDS;
 
 /**
  * After the game: a single capture segment's live track, as long as the
@@ -131,7 +147,7 @@ export async function finishLiveMasked(options: {
   }
   writeFileSync(
     output.replace(/\.mp4$/, ".json"),
-    `${JSON.stringify({ version: LIVE_MASKED_VERSION, fps: MASKED_FPS, ...REFERENCE, source: profile.source, globalScale, minimap: m, regions: liveRegions(profile, globalScale), profileFrom: profile.from ?? null }, null, 2)}\n`,
+    `${JSON.stringify(liveMaskedJson(profile, globalScale), null, 2)}\n`,
   );
   return { written: LIVE_MASKED_FILE };
 }

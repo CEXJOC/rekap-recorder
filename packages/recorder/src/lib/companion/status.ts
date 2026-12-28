@@ -40,6 +40,8 @@ export const companionStatusSchema = z.object({
   analysisRetryWhy: z.enum(WAIT_REASONS).nullable().optional(),
   /** Ended game whose video is being made, also while the next game records. */
   finalizingSession: z.string().nullable().optional(),
+  /** Games whose video could not be made yet, and the room to free on the disk (GB); null when the disk is not the cause. */
+  videosWaiting: z.object({ games: z.number(), freeGb: z.number().nullable() }).nullable().optional(),
 });
 export type CompanionStatus = z.infer<typeof companionStatusSchema>;
 

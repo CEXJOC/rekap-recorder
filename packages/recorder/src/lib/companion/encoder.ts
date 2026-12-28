@@ -126,13 +126,13 @@ export function buildCaptureArgs(settings: CaptureSettings, output: string) {
     ...argv("-progress pipe:1 -stats_period 0.5"),
     ...["-f", "lavfi", "-i", captureFilter(settings)],
     ...(profile
-      ? ["-filter_complex_threads", "1", "-filter_complex", analysisTrackGraph(profile, true, Boolean(settings.analysisClock)), "-map", "[full]"]
+      ? ["-filter_complex_threads", "1", "-filter_complex", analysisTrackGraph(profile, true, Boolean(settings.analysisClock), profile.track === "masked"), "-map", "[full]"]
       : []),
     "-an",
     ...encoderArgs(settings),
     ...argv("-f matroska -cluster_time_limit 1000 -flush_packets 1"),
     ...["-y", output],
-    ...(profile ? (profile.track === "masked" ? maskedTrackOutputArgs(analysisSegmentFile(output)) : analysisTrackOutputArgs(analysisSegmentFile(output))) : []),
+    ...(profile ? (profile.track === "masked" ? maskedTrackOutputArgs(analysisSegmentFile(output), profile.noLoss) : analysisTrackOutputArgs(analysisSegmentFile(output))) : []),
   ];
 }
 

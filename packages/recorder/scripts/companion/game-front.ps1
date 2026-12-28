@@ -22,8 +22,14 @@ public static class RekapGameFront {
 '@
 $last = -1
 $lastSent = [long]0
+$league = [uint32[]]@()
+$listed = [DateTime]::MinValue
 while ($true) {
-  $league = [uint32[]]@(Get-Process -Name 'League of Legends' -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+  # League's processes are listed once a second; the window in front is read at each turn.
+  if (([DateTime]::UtcNow - $listed).TotalMilliseconds -ge 1000) {
+    $league = [uint32[]]@(Get-Process -Name 'League of Legends' -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+    $listed = [DateTime]::UtcNow
+  }
   $front = [RekapGameFront]::Front($league)
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   if ($front -ne $last -or ($now - $lastSent) -ge $HeartbeatMs) {

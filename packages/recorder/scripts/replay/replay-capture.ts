@@ -193,6 +193,18 @@ export const stop = (reason: string) => {
 /** Why the run is stopping, or null. */
 export const stopped = () => stopReason;
 
+/** The recording was given up because the run was stopping or its hours were over: not the game's fault. */
+export class StoppedError extends Error {}
+// The queue's recording hours (--within-hours); null records at any time.
+let inHours: (() => boolean) | null = null;
+/** From now on a replay is opened, and a recording that paused goes on, only while `check` is true and no stop was asked. */
+export const recordOnlyWhile = (check: () => boolean) => {
+  inHours = check;
+};
+function assertInHours() {
+  if (inHours && (stopReason || !inHours())) throw new StoppedError(stopReason ?? "the recording hours are over");
+}
+
 /** A problem with the setup rather than the game: the queue stops. */
 export class SetupError extends Error {}
 /** A problem with this game's replay (not downloadable, incompatible): skip it. */
@@ -310,6 +322,7 @@ async function openReplay(gameId: string) {
     if ((await gameProcessIds()).length) throw new SetupError("Un jeu ou un replay est déjà ouvert : aucune fenêtre n’est fermée.");
   }
   await setReplaySettings();
+  assertInHours();
   await forceReplayDisplay();
   await launchReplay(gameId);
   openedReplay = await replayProcessId();
@@ -605,6 +618,7 @@ async function recordPng(
   let reopen = false;
   for (let piece = 0; frames < expected; piece++) {
     if (piece > 0) {
+      assertInHours();
       if (piece > MAX_RESUMES || stopReason)
         throw new Error(`Recording stopped ${piece} times; ${frames} of ${expected} frames.`);
       if (!reopen)
@@ -612,6 +626,7 @@ async function recordPng(
           `${label}: recording stopped at ${fmt(start + frames / rate)} (${touched ? "someone used the PC" : "the game lost focus"})`,
         );
       await waitUntilIdle(reopen ? "to open the replay again" : "to resume the recording");
+      assertInHours();
       if (reopen) await recover!();
       else if (touched && restore) await restore();
       reopen = false;
@@ -915,6 +930,8 @@ function findMinimap(frame: Raster): LocateResult {
     maxSize: frame.height * 0.6,
     offsetX: rx,
     offsetY: ry,
+    // Every recording so far was cut this way, and the replay readers were fitted on those cuts.
+    exact: false,
   });
   if (found.score < 0.4) throw new SetupError(`Minimap not found (score ${found.score.toFixed(2)}).`);
   return found;

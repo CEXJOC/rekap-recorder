@@ -1,10 +1,12 @@
 import { z } from "zod";
 import {
   blackBoxes,
+  evenRegion,
   keptRegions,
   MASKED_FPS,
   MASKED_SIZE,
   REGION_ANCHORS,
+  trackQuality,
 } from "./masked-screen";
 import { fitGraph, screenFit } from "./screen-fit";
 
@@ -29,6 +31,8 @@ export const analysisTrackProfileSchema = z
      */
     track: z.enum(["analysis", "masked"]).optional(),
     globalScale: z.number().min(0).max(1).nullable().optional(),
+    /** The masked track without any loss: the video's own colour format (4:2:0) from end to end, black boxes on even edges. */
+    noLoss: z.boolean().optional(),
   })
   .superRefine((p, ctx) => {
     if (
@@ -133,6 +137,28 @@ export function analysisClockCommand(
   return `csetpts@${CLOCK_FILTER} -1 expr PTS-${(-shift).toFixed(3)}/TB\n`;
 }
 
+const FRONT_FILTER = "front";
+/**
+ * The masked track is black while League's window is not known to be in
+ * front (game-front.ts): an alt-tab or a window over the game would put
+ * another window's pixels in the kept surfaces, and the track may be sent
+ * during the game. It starts black; this command, on ffmpeg's stdin, shows or
+ * hides it. A frame is shown only when the watcher said League was in front
+ * after that frame was read, the rule of the track made after the game
+ * (game-front.ts FOREGROUND_RULE): the frames reach the black box
+ * FRONT_DELAY_SECONDS after they were read (their timestamps unchanged), and
+ * the box closes when the watcher says League left, or says nothing for
+ * FRONT_SILENCE_MS, which is shorter. It opens again only FRONT_SHOW_AFTER_MS
+ * after League came back, once the frames read before that have passed.
+ */
+const FRONT_DELAY_FRAMES = 6;
+export const FRONT_DELAY_SECONDS = FRONT_DELAY_FRAMES / MASKED_FPS;
+export const FRONT_SHOW_AFTER_MS = 4_500;
+export const FRONT_SILENCE_MS = 2_500;
+/** Between two lines of the watcher while nothing changes: two may be late before the track goes black. */
+export const FRONT_HEARTBEAT_MS = 1_000;
+export const trackFrontCommand = (front: boolean) => `cdrawbox@${FRONT_FILTER} -1 enable ${front ? 0 : 1}\n`;
+
 /** The track's frames a second: the analysis track's, or masked.mp4's for the masked one. */
 export const trackFps = (profile: Pick<AnalysisTrackProfile, "track">) => (profile.track === "masked" ? MASKED_FPS : ANALYSIS_TRACK_FPS);
 
@@ -141,16 +167,19 @@ export function analysisTrackGraph(
   profile: AnalysisTrackProfile,
   hardware = true,
   clocked = false,
+  /** The capture's own masked track: black unless League is in front (trackFrontCommand). */
+  followsFront = false,
 ) {
   const p = analysisTrackProfileSchema.parse(profile);
   const masked = p.track === "masked";
+  const noLoss = masked && Boolean(p.noLoss);
   const regions = masked
-    ? keptRegions(MASKED_SIZE, p.minimap, p.globalScale ?? null)!.map((r) => ({ ...r, anchor: REGION_ANCHORS[r.name] }))
+    ? keptRegions(MASKED_SIZE, p.minimap, p.globalScale ?? null)!.map((r) => ({ ...(noLoss ? evenRegion(r) : r), anchor: REGION_ANCHORS[r.name] }))
     : analysisTrackRegions(p.minimap);
   const fit = fitGraph(
     screenFit(p.source),
     regions,
-    masked ? "yuv444p" : "rgb24",
+    noLoss ? "yuv420p" : masked ? "yuv444p" : "rgb24",
     [
       ...(clocked ? [`setpts@${CLOCK_FILTER}=PTS`] : []),
       `fps=${trackFps(p)}`,
@@ -163,7 +192,12 @@ export function analysisTrackGraph(
         `drawbox=x=${b.x}:y=${b.y}:w=${b.width}:h=${b.height}:color=black:t=fill`,
     )
     .join(",");
-  return `[0:v]split=2[full][analysis-source];${fit};[fit]${mask || "null"}[analysis]`;
+  // tmix with all its weight on the oldest of its frames is a delay; setpts and trim give each frame its own time back.
+  const front =
+    masked && followsFront
+      ? `,tmix=frames=${FRONT_DELAY_FRAMES + 1}:weights='1${" 0".repeat(FRONT_DELAY_FRAMES)}',setpts=PTS-${FRONT_DELAY_SECONDS}/TB,trim=start=0,drawbox@${FRONT_FILTER}=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable=1`
+      : "";
+  return `[0:v]split=2[full][analysis-source];${fit};[fit]${mask || "null"}${front}[analysis]`;
 }
 
 /**
@@ -171,10 +205,10 @@ export function analysisTrackGraph(
  * settings, one thread (the game runs beside it), Matroska so a killed
  * capture keeps what it wrote.
  */
-export function maskedTrackOutputArgs(file: string) {
+export function maskedTrackOutputArgs(file: string, noLoss = false) {
   return [
     "-map", "[analysis]", "-an",
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-threads", "1",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", trackQuality(noLoss), "-pix_fmt", "yuv420p", "-threads", "1",
     "-f", "matroska", "-cluster_time_limit", "1000", "-flush_packets", "1",
     "-y", file,
   ];

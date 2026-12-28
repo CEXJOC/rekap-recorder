@@ -6,9 +6,10 @@
 // (scripts/companion/game-front.ps1: Windows window metadata, as the monitor
 // check reads). Each change is appended to the session's game-front.ndjson at
 // once, so a crash keeps what was seen. Windows only; elsewhere nothing runs.
-import { spawn } from "node:child_process";
+import type { spawn } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { startProcess } from "./process";
 
 export const GAME_FRONT_FILE = "game-front.ndjson";
 
@@ -140,13 +141,24 @@ type Spawn = typeof spawn;
 export function watchGameFront(
   root: string,
   dir: string,
-  options: { spawn?: Spawn; platform?: NodeJS.Platform; log?: (text: string) => void } = {},
+  options: {
+    spawn?: Spawn;
+    platform?: NodeJS.Platform;
+    log?: (text: string) => void;
+    /** Each line as it is read: the masked track recorded in game follows it (capture.ts setFront). */
+    onChange?: (front: boolean) => void;
+    /** How often the window is looked at (ms): 1000 for the log alone, 100 when the track follows it. */
+    everyMs?: number;
+    /** The longest wait between two lines while nothing changes (ms); game-front.ps1's own 5 s without. */
+    heartbeatMs?: number;
+  } = {},
 ): { stop: () => void } | null {
   if ((options.platform ?? process.platform) !== "win32") return null;
-  const child = (options.spawn ?? spawn)(
+  const child = startProcess(
     "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(root, "scripts/companion/game-front.ps1")],
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(root, "scripts/companion/game-front.ps1"), ...(options.everyMs ? ["-EveryMs", String(options.everyMs)] : []), ...(options.heartbeatMs ? ["-HeartbeatMs", String(options.heartbeatMs)] : [])],
     { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+    options.spawn,
   );
   let rest = "";
   child.stdout?.on("data", (chunk: Buffer) => {
@@ -155,6 +167,7 @@ export function watchGameFront(
     for (const line of lines) {
       const change = parseFrontLine(line);
       if (!change) continue;
+      options.onChange?.(change.front === 1);
       try {
         appendFileSync(path.join(dir, GAME_FRONT_FILE), `${JSON.stringify(change)}\n`);
       } catch {}
